@@ -65,8 +65,13 @@ outbound-manifest manifest seal-manifest \
   --approved-by user \
   --approval-note '2026-08-28 chat: 送って'
 
-# 外部サービスの送信ボタンを押す直前に必須
+# 外部サービスの送信ボタンを押す直前に必須 (検証済み本文は --output text または JSON の .Body から取得する)
 outbound-manifest manifest verify-manifest --manifest-file .claude-dev/task/outbound.json
+
+# 送信直前の最終ペイロード (フォーム入力値や生成済み本文) を BodySha256 と機械照合する場合
+outbound-manifest manifest verify-manifest \
+  --manifest-file .claude-dev/task/outbound.json \
+  --actual-body-file payload.txt
 ```
 
 ### 本文ファイルの前置き
@@ -98,7 +103,7 @@ AWS CLI と同じ文法 `outbound-manifest [global options] <command> <subcomman
 | `manifest check-manifest` | `--manifest-file` | `ManifestFile` `Channel` `Context` `Recipients` `BodyBytes` `BodySha256` `Attachments` `ContentSha256` `Sealed` |
 | `manifest review-manifest` | `--manifest-file` | 宛先・件名・`Body`・添付・`ContentSha256`。`--output text` で承認用の Markdown を出す |
 | `manifest seal-manifest` | `--manifest-file` `--approval-note` (必須)、`--approved-by` (既定 `user`)、`--approved-at` (RFC 3339、既定は現在時刻) | `ManifestFile` `ApprovedBy` `ApprovedAt` `ApprovalNote` `ContentSha256` |
-| `manifest verify-manifest` | `--manifest-file` | check の結果。承認時の content hash と一致しなければ失敗する |
+| `manifest verify-manifest` | `--manifest-file` (必須)、`--actual-body` / `--actual-body-file` (任意、`-` で標準入力) | check の結果 + `To` `Cc` `Bcc` `Subject` `Body` `ActualBodyVerified`。`--output text` で前置き除去済みの確定本文だけを出力する。承認時の content hash または実本文の `BodySha256` と一致しなければ失敗する |
 
 - `--body-file` と `--attachments` のパスは manifest のディレクトリからの相対で解決する。
 - 値の先頭が `file://` ならファイルの中身を値として読む (例: `--context file://context.txt`)。パスを取るパラメータにはパスをそのまま渡す。

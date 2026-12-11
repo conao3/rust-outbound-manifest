@@ -148,6 +148,26 @@ impl ReviewReport {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+pub struct VerifyReport {
+    pub manifest_file: PathBuf,
+    pub channel: String,
+    pub context: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: Option<String>,
+    pub recipients: usize,
+    pub body_bytes: u64,
+    pub body_sha256: String,
+    pub body: String,
+    pub attachments: Vec<AttachmentReport>,
+    pub content_sha256: String,
+    pub sealed: bool,
+    pub actual_body_verified: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct SealReport {
     pub manifest_file: PathBuf,
     pub approved_by: String,
@@ -472,7 +492,7 @@ pub fn seal(
     })
 }
 
-pub fn verify(loaded: &LoadedManifest) -> Result<CheckReport> {
+pub fn verify(loaded: &LoadedManifest, actual_body: Option<&[u8]>) -> Result<VerifyReport> {
     let report = check(loaded)?;
     let approval = loaded
         .manifest
@@ -485,7 +505,44 @@ pub fn verify(loaded: &LoadedManifest) -> Result<CheckReport> {
             approval.content_sha256, report.content_sha256
         )));
     }
-    Ok(report)
+    let body = read_body(loaded)?;
+    let current_body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
+    if current_body_sha256 != report.body_sha256 {
+        return Err(target(format!(
+            "approved body changed during verification: expected {}, current {current_body_sha256}",
+            report.body_sha256
+        )));
+    }
+    if let Some(actual) = actual_body {
+        let actual_sha256 = hex::encode(Sha256::digest(actual));
+        if actual_sha256 != report.body_sha256 {
+            return Err(target(format!(
+                "actual body does not match approved body: approved {} ({} bytes), actual {} ({} bytes)",
+                report.body_sha256,
+                report.body_bytes,
+                actual_sha256,
+                actual.len()
+            )));
+        }
+    }
+    let manifest = &loaded.manifest;
+    Ok(VerifyReport {
+        manifest_file: report.manifest_file,
+        channel: report.channel,
+        context: report.context,
+        to: manifest.to.clone(),
+        cc: manifest.cc.clone(),
+        bcc: manifest.bcc.clone(),
+        subject: manifest.subject.clone(),
+        recipients: report.recipients,
+        body_bytes: report.body_bytes,
+        body_sha256: report.body_sha256,
+        body,
+        attachments: report.attachments,
+        content_sha256: report.content_sha256,
+        sealed: report.sealed,
+        actual_body_verified: actual_body.is_some(),
+    })
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -565,9 +622,23 @@ mod tests {
         let (directory, path) = fixture();
         let report = check(&load(&path).unwrap()).unwrap();
         approve(&path, report.content_sha256);
-        verify(&load(&path).unwrap()).unwrap();
+        let verified = verify(&load(&path).unwrap(), None).unwrap();
+        assert_eq!(verified.body, "Hello,\n\nPlease see the attached file.\n");
+        assert!(!verified.actual_body_verified);
+        let verified_actual = verify(
+            &load(&path).unwrap(),
+            Some(b"Hello,\n\nPlease see the attached file.\n"),
+        )
+        .unwrap();
+        assert!(verified_actual.actual_body_verified);
+        assert!(
+            error_message(verify(&load(&path).unwrap(), Some(b"wrong\n")))
+                .contains("actual body does not match approved body")
+        );
         fs::write(directory.path().join("body.md"), "changed\n").unwrap();
-        assert!(error_message(verify(&load(&path).unwrap())).contains("approved content changed"));
+        assert!(
+            error_message(verify(&load(&path).unwrap(), None)).contains("approved content changed")
+        );
     }
 
     #[test]
@@ -592,18 +663,24 @@ mod tests {
         );
 
         approve(&path, report.content_sha256);
-        fs::write(
-            &body,
-            "- 宛先: person@example.com\n- 案 A で確定\n\n---\n\nHello,\n",
-        )
-        .unwrap();
-        verify(&load(&path).unwrap()).unwrap();
+        let raw_with_preamble = "- 宛先: person@example.com\n- 案 A で確定\n\n---\n\nHello,\n";
+        fs::write(&body, raw_with_preamble).unwrap();
+        let verified = verify(&load(&path).unwrap(), Some(b"Hello,\n")).unwrap();
+        assert_eq!(verified.body, "Hello,\n");
+        assert!(verified.actual_body_verified);
+        assert!(error_message(verify(
+            &load(&path).unwrap(),
+            Some(raw_with_preamble.as_bytes())
+        ))
+        .contains("actual body does not match approved body"));
         fs::write(
             &body,
             "- 宛先: person@example.com\n- 案 A で確定\n\n---\n\nHello!\n",
         )
         .unwrap();
-        assert!(error_message(verify(&load(&path).unwrap())).contains("approved content changed"));
+        assert!(
+            error_message(verify(&load(&path).unwrap(), None)).contains("approved content changed")
+        );
     }
 
     #[test]

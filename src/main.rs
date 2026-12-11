@@ -3,13 +3,17 @@ mod grammar;
 mod manifest;
 mod output;
 
-use std::path::PathBuf;
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 
-use error::{other, Result};
+use error::{other, target, Result};
 use manifest::{Channel, NewManifest};
 use output::{OutputFormat, Response};
 
@@ -53,7 +57,7 @@ enum ManifestCommand {
     Seal(SealManifestArgs),
     /// Fail unless the current content matches the sealed approval. Run right before sending
     #[command(name = "verify-manifest")]
-    Verify(ManifestFileArgs),
+    Verify(VerifyManifestArgs),
 }
 
 #[derive(Args)]
@@ -92,6 +96,19 @@ struct ManifestFileArgs {
     /// Path of the manifest JSON
     #[arg(long)]
     manifest_file: PathBuf,
+}
+
+#[derive(Args)]
+struct VerifyManifestArgs {
+    /// Path of the manifest JSON
+    #[arg(long)]
+    manifest_file: PathBuf,
+    /// Exact body text to compare against the approved BodySha256 (supports file:// and file:///dev/stdin)
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "actual_body_file")]
+    actual_body: Option<String>,
+    /// Path of a file (or `-` for stdin) whose raw bytes are compared against the approved BodySha256
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "actual_body")]
+    actual_body_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -186,8 +203,30 @@ fn run() -> Result<()> {
             ("seal-manifest", response(&report, None)?)
         }
         ManifestCommand::Verify(args) => {
-            let report = manifest::verify(&manifest::load(&args.manifest_file)?)?;
-            ("verify-manifest", response(&report, None)?)
+            let actual_bytes = match (args.actual_body, args.actual_body_file) {
+                (Some(body), None) => Some(body.into_bytes()),
+                (None, Some(path)) => {
+                    let bytes = if path == Path::new("-") {
+                        let mut buf = Vec::new();
+                        std::io::stdin()
+                            .read_to_end(&mut buf)
+                            .map_err(|error| target(format!("stdin: {error}")))?;
+                        buf
+                    } else {
+                        fs::read(&path)
+                            .map_err(|error| target(format!("{}: {error}", path.display())))?
+                    };
+                    Some(bytes)
+                }
+                (None, None) => None,
+                (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
+            };
+            let report = manifest::verify(
+                &manifest::load(&args.manifest_file)?,
+                actual_bytes.as_deref(),
+            )?;
+            let text = report.body.clone();
+            ("verify-manifest", response(&report, Some(text))?)
         }
     };
     print!(

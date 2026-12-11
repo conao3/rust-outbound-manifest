@@ -281,3 +281,147 @@ fn file_dev_stdin_reads_a_socket_stdin() {
         "{stderr}"
     );
 }
+
+#[test]
+fn verify_manifest_outputs_body_and_checks_actual_body() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    json(&run(
+        dir,
+        &with(
+            &[
+                "manifest",
+                "seal-manifest",
+                "--approval-note",
+                "chat: 送って",
+            ],
+            MANIFEST,
+        ),
+    ));
+
+    let verified = json(&run(dir, &with(&["manifest", "verify-manifest"], MANIFEST)));
+    assert_eq!(verified["Body"], "Hello,\n");
+    assert_eq!(verified["Subject"], "Documents");
+    assert_eq!(verified["ActualBodyVerified"], false);
+
+    let text_out = run(
+        dir,
+        &with(
+            &["manifest", "verify-manifest", "--output", "text"],
+            MANIFEST,
+        ),
+    );
+    assert_eq!(text_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(text_out.stdout).unwrap(), "Hello,\n");
+
+    let payload = dir.join("payload.txt");
+    fs::write(&payload, "Hello,\n").unwrap();
+    let checked_file = json(&run(
+        dir,
+        &[
+            "manifest",
+            "verify-manifest",
+            "--manifest-file",
+            "task/outbound.json",
+            "--actual-body-file",
+            "payload.txt",
+        ],
+    ));
+    assert_eq!(checked_file["ActualBodyVerified"], true);
+
+    // Passing the raw draft file (including preamble above `---`) must fail with 254.
+    let raw_preamble = run(
+        dir,
+        &[
+            "manifest",
+            "verify-manifest",
+            "--manifest-file",
+            "task/outbound.json",
+            "--actual-body-file",
+            "task/body.md",
+        ],
+    );
+    assert_eq!(raw_preamble.status.code(), Some(254));
+    assert!(String::from_utf8_lossy(&raw_preamble.stderr)
+        .contains("actual body does not match approved body"));
+
+    // Passing exact body via `--actual-body-file -` on stdin succeeds.
+    let stdin_ok = run_with_socket_stdin(
+        dir,
+        &[
+            "manifest",
+            "verify-manifest",
+            "--manifest-file",
+            "task/outbound.json",
+            "--actual-body-file",
+            "-",
+        ],
+        "Hello,\n",
+    );
+    assert_eq!(stdin_ok.status.code(), Some(0));
+    assert_eq!(json(&stdin_ok)["ActualBodyVerified"], true);
+
+    // Passing both flags is a syntax error (252).
+    let conflict = run(
+        dir,
+        &[
+            "manifest",
+            "verify-manifest",
+            "--manifest-file",
+            "task/outbound.json",
+            "--actual-body",
+            "Hello,\n",
+            "--actual-body-file",
+            "payload.txt",
+        ],
+    );
+    assert_eq!(conflict.status.code(), Some(252));
+}
+
+#[test]
+fn verify_manifest_actual_body_allows_leading_hyphen() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    fs::write(dir.join("body.md"), "- memo\n\n---\n- bullet body\n").unwrap();
+    json(&run(
+        dir,
+        &[
+            "manifest",
+            "create-manifest",
+            "--manifest-file",
+            "m.json",
+            "--channel",
+            "form",
+            "--context",
+            "Web form",
+            "--body-file",
+            "body.md",
+        ],
+    ));
+    json(&run(
+        dir,
+        &[
+            "manifest",
+            "seal-manifest",
+            "--manifest-file",
+            "m.json",
+            "--approval-note",
+            "approved",
+        ],
+    ));
+    let stdin_ok = run_with_socket_stdin(
+        dir,
+        &[
+            "manifest",
+            "verify-manifest",
+            "--manifest-file",
+            "m.json",
+            "--actual-body",
+            "file:///dev/stdin",
+        ],
+        "- bullet body\n",
+    );
+    assert_eq!(stdin_ok.status.code(), Some(0));
+    assert_eq!(json(&stdin_ok)["ActualBodyVerified"], true);
+}
