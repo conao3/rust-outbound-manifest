@@ -1,8 +1,9 @@
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
@@ -10,7 +11,10 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{other, parameter, target, Result};
+use crate::{
+    error::{other, parameter, target, Result},
+    files::{self, RegularFile, MAX_ATTACHMENT_BYTES},
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +200,11 @@ struct CanonicalAttachment<'a> {
     sha256: &'a str,
 }
 
+struct Snapshot {
+    report: CheckReport,
+    body: String,
+}
+
 struct BodyDocument<'a> {
     preamble: Option<&'a str>,
     body: &'a str,
@@ -219,47 +228,65 @@ pub struct NewManifest {
 }
 
 pub fn create(path: &Path, input: NewManifest) -> Result<CheckReport> {
-    if path.exists() {
-        return Err(target(format!("{} already exists", path.display())));
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Err(target(format!("{} already exists", path.display()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(path_error(path, error)),
     }
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut attachments = Vec::new();
-    for attachment in input.attachments {
-        attachments.push(Attachment {
-            sha256: sha256(&resolve(base, &attachment))?,
-            path: attachment,
-        });
+    let mut loaded = LoadedManifest::new(
+        path,
+        Manifest {
+            schema: 1,
+            channel: input.channel,
+            context: input.context,
+            to: input.to,
+            cc: input.cc,
+            bcc: input.bcc,
+            subject: input.subject,
+            body_file: input.body_file,
+            attachments: Vec::new(),
+            allow_placeholders: Vec::new(),
+            approval: None,
+        },
+    );
+    let snapshot = evaluate(
+        &loaded,
+        input.attachments.iter().map(|path| (path.as_path(), None)),
+    )?;
+    loaded.manifest.attachments = snapshot
+        .report
+        .attachments
+        .iter()
+        .map(|attachment| Attachment {
+            path: attachment.path.clone(),
+            sha256: attachment.sha256.clone(),
+        })
+        .collect();
+    atomic_write_json(path, &loaded.manifest, WriteMode::Create)?;
+    Ok(snapshot.report)
+}
+
+impl LoadedManifest {
+    fn new(path: &Path, manifest: Manifest) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            base: path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+            manifest,
+        }
     }
-    let manifest = Manifest {
-        schema: 1,
-        channel: input.channel,
-        context: input.context,
-        to: input.to,
-        cc: input.cc,
-        bcc: input.bcc,
-        subject: input.subject,
-        body_file: input.body_file,
-        attachments,
-        allow_placeholders: Vec::new(),
-        approval: None,
-    };
-    atomic_write_json(path, &manifest)?;
-    check(&load(path)?)
+}
+
+fn path_error(path: &Path, error: impl std::fmt::Display) -> crate::error::Error {
+    target(format!("{}: {error}", path.display()))
 }
 
 pub fn load(path: &Path) -> Result<LoadedManifest> {
-    let raw =
-        fs::read_to_string(path).map_err(|error| target(format!("{}: {error}", path.display())))?;
-    let manifest = serde_json::from_str(&raw)
-        .map_err(|error| target(format!("{}: {error}", path.display())))?;
-    Ok(LoadedManifest {
-        path: path.to_path_buf(),
-        base: path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf(),
-        manifest,
-    })
+    let raw = files::read_path(path).map_err(|error| path_error(path, error))?;
+    let manifest = serde_json::from_slice(&raw).map_err(|error| path_error(path, error))?;
+    Ok(LoadedManifest::new(path, manifest))
 }
 
 fn resolve(base: &Path, path: &Path) -> PathBuf {
@@ -270,9 +297,30 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn sha256(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).map_err(|error| target(format!("{}: {error}", path.display())))?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn parse_expected_digest(digest: &str) -> std::result::Result<String, String> {
+    if !is_sha256(digest) {
+        return Err("expected a 64-digit hexadecimal SHA-256 digest".to_string());
+    }
+    Ok(digest.to_ascii_lowercase())
+}
+
+fn check_expected_digest(expected: Option<&str>, actual: &str) -> Result<()> {
+    if let Some(expected) = expected {
+        if expected != actual {
+            return Err(target(format!(
+                "content sha256 does not match the expected digest: expected {expected}, current {actual}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn split_body(raw: &str) -> BodyDocument<'_> {
@@ -297,8 +345,9 @@ fn split_body(raw: &str) -> BodyDocument<'_> {
 
 fn read_body(loaded: &LoadedManifest) -> Result<String> {
     let body_path = resolve(&loaded.base, &loaded.manifest.body_file);
-    let raw = fs::read_to_string(&body_path)
-        .map_err(|error| target(format!("{}: {error}", body_path.display())))?;
+    let raw = files::read_path(&body_path)
+        .and_then(files::utf8)
+        .map_err(|error| path_error(&body_path, error))?;
     let document = split_body(&raw);
     if document.body.trim().is_empty() {
         return Err(target(match document.preamble {
@@ -325,6 +374,24 @@ fn placeholder_hits<'a>(value: &'a str, allow: &[String]) -> Vec<&'a str> {
 }
 
 pub fn check(loaded: &LoadedManifest) -> Result<CheckReport> {
+    Ok(snapshot(loaded)?.report)
+}
+
+fn snapshot(loaded: &LoadedManifest) -> Result<Snapshot> {
+    evaluate(
+        loaded,
+        loaded
+            .manifest
+            .attachments
+            .iter()
+            .map(|attachment| (attachment.path.as_path(), Some(attachment.sha256.as_str()))),
+    )
+}
+
+fn evaluate<'a>(
+    loaded: &LoadedManifest,
+    attachments: impl IntoIterator<Item = (&'a Path, Option<&'a str>)>,
+) -> Result<Snapshot> {
     let manifest = &loaded.manifest;
     if manifest.schema != 1 {
         return Err(target(format!(
@@ -367,40 +434,40 @@ pub fn check(loaded: &LoadedManifest) -> Result<CheckReport> {
     }
 
     let body_bytes = body.len() as u64;
-    let body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
+    let body_sha256 = sha256(body.as_bytes());
     let mut seen = HashSet::new();
     let mut attachment_reports = Vec::new();
-    for attachment in &manifest.attachments {
-        let path = resolve(&loaded.base, &attachment.path);
-        let canonical = path
-            .canonicalize()
-            .map_err(|error| target(format!("{}: {error}", path.display())))?;
-        if !seen.insert(canonical) {
+    for (attachment, expected) in attachments {
+        let path = resolve(&loaded.base, attachment);
+        let file = RegularFile::open(&path, MAX_ATTACHMENT_BYTES)
+            .map_err(|error| path_error(&path, error))?;
+        if !seen.insert(file.identity()) {
             return Err(target(format!(
                 "duplicate attachment: {}",
-                attachment.path.display()
+                attachment.display()
             )));
         }
-        let metadata =
-            fs::metadata(&path).map_err(|error| target(format!("{}: {error}", path.display())))?;
-        if !metadata.is_file() || metadata.len() == 0 {
+        let (bytes, sha256) = file
+            .digest(MAX_ATTACHMENT_BYTES)
+            .map_err(|error| path_error(&path, error))?;
+        if bytes == 0 {
             return Err(target(format!(
-                "attachment is not a non-empty file: {}",
-                path.display()
+                "attachment is empty: {}",
+                attachment.display()
             )));
         }
-        let actual = sha256(&path)?;
-        if actual != attachment.sha256 {
-            return Err(target(format!(
-                "attachment sha256 mismatch for {}: manifest {}, actual {actual}",
-                attachment.path.display(),
-                attachment.sha256
-            )));
+        if let Some(expected) = expected {
+            if expected != sha256 {
+                return Err(target(format!(
+                    "attachment sha256 mismatch for {}: manifest {expected}, actual {sha256}",
+                    attachment.display(),
+                )));
+            }
         }
         attachment_reports.push(AttachmentReport {
-            path: attachment.path.clone(),
-            bytes: metadata.len(),
-            sha256: actual,
+            path: attachment.to_path_buf(),
+            bytes,
+            sha256,
         });
     }
 
@@ -414,8 +481,7 @@ pub fn check(loaded: &LoadedManifest) -> Result<CheckReport> {
         subject: &manifest.subject,
         body_file: &manifest.body_file,
         body_sha256: &body_sha256,
-        attachments: manifest
-            .attachments
+        attachments: attachment_reports
             .iter()
             .map(|attachment| CanonicalAttachment {
                 path: &attachment.path,
@@ -424,8 +490,8 @@ pub fn check(loaded: &LoadedManifest) -> Result<CheckReport> {
             .collect(),
     };
     let encoded = serde_json::to_vec(&canonical).map_err(|error| other(error.to_string()))?;
-    let content_sha256 = hex::encode(Sha256::digest(encoded));
-    Ok(CheckReport {
+    let content_sha256 = sha256(&encoded);
+    let report = CheckReport {
         manifest_file: loaded.path.clone(),
         channel: manifest.channel.as_str().to_string(),
         context: manifest.context.clone(),
@@ -435,11 +501,12 @@ pub fn check(loaded: &LoadedManifest) -> Result<CheckReport> {
         attachments: attachment_reports,
         content_sha256,
         sealed: manifest.approval.is_some(),
-    })
+    };
+    Ok(Snapshot { report, body })
 }
 
 pub fn review(loaded: &LoadedManifest) -> Result<ReviewReport> {
-    let report = check(loaded)?;
+    let Snapshot { report, body } = snapshot(loaded)?;
     let manifest = &loaded.manifest;
     Ok(ReviewReport {
         manifest_file: report.manifest_file,
@@ -450,7 +517,7 @@ pub fn review(loaded: &LoadedManifest) -> Result<ReviewReport> {
         bcc: manifest.bcc.clone(),
         subject: manifest.subject.clone(),
         body_file: manifest.body_file.clone(),
-        body: read_body(loaded)?,
+        body,
         attachments: report.attachments,
         content_sha256: report.content_sha256,
         sealed: report.sealed,
@@ -462,6 +529,7 @@ pub fn seal(
     approved_by: String,
     approval_note: String,
     approved_at: Option<String>,
+    expected_digest: Option<&str>,
 ) -> Result<SealReport> {
     if approved_by.trim().is_empty() || approval_note.trim().is_empty() {
         return Err(parameter(
@@ -476,13 +544,14 @@ pub fn seal(
     };
     let mut loaded = load(path)?;
     let report = check(&loaded)?;
+    check_expected_digest(expected_digest, &report.content_sha256)?;
     loaded.manifest.approval = Some(Approval {
         by: approved_by.clone(),
         approved_at,
         note: approval_note.clone(),
         content_sha256: report.content_sha256.clone(),
     });
-    atomic_write_json(path, &loaded.manifest)?;
+    atomic_write_json(path, &loaded.manifest, WriteMode::Replace)?;
     Ok(SealReport {
         manifest_file: path.to_path_buf(),
         approved_by,
@@ -492,29 +561,58 @@ pub fn seal(
     })
 }
 
-pub fn verify(loaded: &LoadedManifest, actual_body: Option<&[u8]>) -> Result<VerifyReport> {
-    let report = check(loaded)?;
+#[derive(Default)]
+pub struct VerifyOptions<'a> {
+    pub actual_body: Option<&'a [u8]>,
+    pub expected_digest: Option<&'a str>,
+    pub max_approval_age: Option<Duration>,
+}
+
+fn check_approval_age(
+    approved_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    limit: Duration,
+) -> Result<()> {
+    let age = (now - approved_at)
+        .to_std()
+        .map_err(|_| target("approval timestamp is in the future"))?;
+    if age > limit {
+        return Err(target(format!(
+            "approval expired: timestamp {}, maximum age {} seconds",
+            approved_at.to_rfc3339(),
+            limit.as_secs()
+        )));
+    }
+    Ok(())
+}
+
+pub fn verify(loaded: &LoadedManifest, options: VerifyOptions<'_>) -> Result<VerifyReport> {
+    let Snapshot { report, body } = snapshot(loaded)?;
     let approval = loaded
         .manifest
         .approval
         .as_ref()
         .ok_or_else(|| target("manifest is not sealed by an explicit user approval"))?;
+    if approval.by.trim().is_empty() || approval.note.trim().is_empty() {
+        return Err(target("approval approver and note must be non-empty"));
+    }
+    if !is_sha256(&approval.content_sha256) {
+        return Err(target(
+            "approval content sha256 must be a 64-digit hexadecimal digest",
+        ));
+    }
     if approval.content_sha256 != report.content_sha256 {
         return Err(target(format!(
             "approved content changed: sealed {}, current {}",
             approval.content_sha256, report.content_sha256
         )));
     }
-    let body = read_body(loaded)?;
-    let current_body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
-    if current_body_sha256 != report.body_sha256 {
-        return Err(target(format!(
-            "approved body changed during verification: expected {}, current {current_body_sha256}",
-            report.body_sha256
-        )));
+    check_expected_digest(options.expected_digest, &report.content_sha256)?;
+    if let Some(limit) = options.max_approval_age {
+        check_approval_age(approval.approved_at, Utc::now(), limit)?;
     }
-    if let Some(actual) = actual_body {
-        let actual_sha256 = hex::encode(Sha256::digest(actual));
+    if let Some(actual) = options.actual_body {
+        let actual_sha256 = sha256(actual);
         if actual_sha256 != report.body_sha256 {
             return Err(target(format!(
                 "actual body does not match approved body: approved {} ({} bytes), actual {} ({} bytes)",
@@ -541,30 +639,47 @@ pub fn verify(loaded: &LoadedManifest, actual_body: Option<&[u8]>) -> Result<Ver
         attachments: report.attachments,
         content_sha256: report.content_sha256,
         sealed: report.sealed,
-        actual_body_verified: actual_body.is_some(),
+        actual_body_verified: options.actual_body.is_some(),
     })
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+enum WriteMode {
+    Create,
+    Replace,
+}
+
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T, mode: WriteMode) -> Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent).map_err(|error| other(error.to_string()))?;
+    fs::create_dir_all(parent).map_err(|error| path_error(parent, error))?;
     let mut encoded = serde_json::to_vec_pretty(value).map_err(|error| other(error.to_string()))?;
     encoded.push(b'\n');
+    if encoded.len() as u64 > files::MAX_INPUT_BYTES {
+        return Err(target(format!(
+            "{}: manifest exceeds the {}-byte limit",
+            path.display(),
+            files::MAX_INPUT_BYTES
+        )));
+    }
     let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).map_err(|error| other(error.to_string()))?;
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| path_error(parent, error))?;
     temporary
         .write_all(&encoded)
-        .map_err(|error| other(error.to_string()))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| other(error.to_string()))?;
-    temporary
-        .persist(path)
-        .map_err(|error| other(error.error.to_string()))?;
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| path_error(path, error))?;
+    let persisted = match mode {
+        WriteMode::Create => temporary.persist_noclobber(path),
+        WriteMode::Replace => temporary.persist(path),
+    };
+    persisted.map_err(|error| {
+        if error.error.kind() == io::ErrorKind::AlreadyExists {
+            target(format!("{} already exists", path.display()))
+        } else {
+            path_error(path, error.error)
+        }
+    })?;
     Ok(())
 }
 
@@ -590,12 +705,12 @@ mod tests {
             body_file: PathBuf::from("body.md"),
             attachments: vec![Attachment {
                 path: PathBuf::from("contract.pdf"),
-                sha256: sha256(&attachment).unwrap(),
+                sha256: sha256(&fs::read(&attachment).unwrap()),
             }],
             allow_placeholders: vec![],
             approval: None,
         };
-        atomic_write_json(&manifest, &value).unwrap();
+        atomic_write_json(&manifest, &value, WriteMode::Create).unwrap();
         (directory, manifest)
     }
 
@@ -607,7 +722,7 @@ mod tests {
             note: "approved in chat".to_string(),
             content_sha256,
         });
-        atomic_write_json(path, &loaded.manifest).unwrap();
+        atomic_write_json(path, &loaded.manifest, WriteMode::Replace).unwrap();
     }
 
     fn error_message<T>(result: Result<T>) -> String {
@@ -618,26 +733,55 @@ mod tests {
     }
 
     #[test]
+    fn no_clobber_at_persist_keeps_the_existing_file() {
+        let (_directory, path) = fixture();
+        let before = fs::read(&path).unwrap();
+        let error = atomic_write_json(&path, &"replacement", WriteMode::Create).unwrap_err();
+        assert_eq!(error.exit_code(), 254);
+        assert!(error.message().contains("already exists"));
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn age_limit_includes_the_boundary_but_not_the_next_nanosecond() {
+        let approval = DateTime::<Utc>::UNIX_EPOCH;
+        let limit = Duration::from_secs(60);
+        let boundary = approval + chrono::Duration::seconds(60);
+        check_approval_age(approval, boundary, limit).unwrap();
+        let expired = boundary + chrono::Duration::nanoseconds(1);
+        assert!(error_message(check_approval_age(approval, expired, limit))
+            .contains("approval expired"));
+    }
+
+    #[test]
     fn seal_and_verify_detect_body_changes() {
         let (directory, path) = fixture();
         let report = check(&load(&path).unwrap()).unwrap();
         approve(&path, report.content_sha256);
-        let verified = verify(&load(&path).unwrap(), None).unwrap();
+        let verified = verify(&load(&path).unwrap(), VerifyOptions::default()).unwrap();
         assert_eq!(verified.body, "Hello,\n\nPlease see the attached file.\n");
         assert!(!verified.actual_body_verified);
         let verified_actual = verify(
             &load(&path).unwrap(),
-            Some(b"Hello,\n\nPlease see the attached file.\n"),
+            VerifyOptions {
+                actual_body: Some(b"Hello,\n\nPlease see the attached file.\n"),
+                ..VerifyOptions::default()
+            },
         )
         .unwrap();
         assert!(verified_actual.actual_body_verified);
-        assert!(
-            error_message(verify(&load(&path).unwrap(), Some(b"wrong\n")))
-                .contains("actual body does not match approved body")
-        );
+        assert!(error_message(verify(
+            &load(&path).unwrap(),
+            VerifyOptions {
+                actual_body: Some(b"wrong\n"),
+                ..VerifyOptions::default()
+            }
+        ))
+        .contains("actual body does not match approved body"));
         fs::write(directory.path().join("body.md"), "changed\n").unwrap();
         assert!(
-            error_message(verify(&load(&path).unwrap(), None)).contains("approved content changed")
+            error_message(verify(&load(&path).unwrap(), VerifyOptions::default()))
+                .contains("approved content changed")
         );
     }
 
@@ -665,12 +809,22 @@ mod tests {
         approve(&path, report.content_sha256);
         let raw_with_preamble = "- 宛先: person@example.com\n- 案 A で確定\n\n---\n\nHello,\n";
         fs::write(&body, raw_with_preamble).unwrap();
-        let verified = verify(&load(&path).unwrap(), Some(b"Hello,\n")).unwrap();
+        let verified = verify(
+            &load(&path).unwrap(),
+            VerifyOptions {
+                actual_body: Some(b"Hello,\n"),
+                ..VerifyOptions::default()
+            },
+        )
+        .unwrap();
         assert_eq!(verified.body, "Hello,\n");
         assert!(verified.actual_body_verified);
         assert!(error_message(verify(
             &load(&path).unwrap(),
-            Some(raw_with_preamble.as_bytes())
+            VerifyOptions {
+                actual_body: Some(raw_with_preamble.as_bytes()),
+                ..VerifyOptions::default()
+            }
         ))
         .contains("actual body does not match approved body"));
         fs::write(
@@ -679,7 +833,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            error_message(verify(&load(&path).unwrap(), None)).contains("approved content changed")
+            error_message(verify(&load(&path).unwrap(), VerifyOptions::default()))
+                .contains("approved content changed")
         );
     }
 

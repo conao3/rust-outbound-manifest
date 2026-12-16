@@ -425,3 +425,232 @@ fn verify_manifest_actual_body_allows_leading_hyphen() {
     assert_eq!(stdin_ok.status.code(), Some(0));
     assert_eq!(json(&stdin_ok)["ActualBodyVerified"], true);
 }
+
+fn assert_target_error(output: Output, text: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(254),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty(), "a failure must not emit a report");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(text), "{stderr}");
+}
+
+#[test]
+fn invalid_create_never_publishes_and_existing_output_is_preserved() {
+    let directory = fixture();
+    let dir = directory.path();
+    let path = dir.join("task/outbound.json");
+    fs::write(dir.join("task/body.md"), "TODO\n").unwrap();
+    assert_target_error(run(dir, CREATE), "unresolved placeholder");
+    assert!(!path.exists());
+
+    fs::write(&path, "existing").unwrap();
+    assert_target_error(run(dir, CREATE), "already exists");
+    assert_eq!(fs::read_to_string(path).unwrap(), "existing");
+}
+
+#[test]
+fn special_attachment_paths_do_not_pass_validation() {
+    use std::os::unix::fs::symlink;
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    let attachment = dir.join("task/doc.pdf");
+    let other = dir.join("task/other.pdf");
+    fs::rename(&attachment, &other).unwrap();
+    symlink("other.pdf", &attachment).unwrap();
+    let args = with(&["manifest", "check-manifest"], MANIFEST);
+    assert_target_error(run(dir, &args), "not a symlink or special file");
+
+    fs::remove_file(&attachment).unwrap();
+    assert_target_error(run(dir, &args), "doc.pdf:");
+    fs::create_dir(&attachment).unwrap();
+    assert_target_error(run(dir, &args), "expected a regular file");
+}
+
+#[test]
+fn duplicate_attachment_inode_and_oversize_attachment_are_rejected() {
+    let directory = fixture();
+    let dir = directory.path();
+    let attachment = dir.join("task/doc.pdf");
+    fs::hard_link(&attachment, dir.join("task/copy.pdf")).unwrap();
+    assert_target_error(
+        run(dir, &with(CREATE, &["copy.pdf"])),
+        "duplicate attachment",
+    );
+    assert!(!dir.join("task/outbound.json").exists());
+
+    let sparse = fs::File::create(attachment).unwrap();
+    sparse.set_len(1024 * 1024 * 1024 + 1).unwrap();
+    assert_target_error(run(dir, CREATE), "1073741824-byte limit");
+    assert!(!dir.join("task/outbound.json").exists());
+}
+
+#[test]
+fn sealing_can_require_the_digest_from_the_review() {
+    let directory = fixture();
+    let dir = directory.path();
+    let created = json(&run(dir, CREATE));
+    let reviewed = json(&run(dir, &with(&["manifest", "review-manifest"], MANIFEST)));
+    assert_eq!(created["ContentSha256"], reviewed["ContentSha256"]);
+    let digest = reviewed["ContentSha256"].as_str().unwrap();
+    let seal = with(
+        &["manifest", "seal-manifest", "--approval-note", "approved"],
+        MANIFEST,
+    );
+    let seal = [seal, vec!["--expected-content-sha256", digest]].concat();
+    let path = dir.join("task/outbound.json");
+    let before = fs::read(&path).unwrap();
+
+    fs::write(dir.join("task/body.md"), "Changed after review\n").unwrap();
+    assert_target_error(run(dir, &seal), "does not match the expected digest");
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    // Editing only the review preamble must not invalidate schema-1 approvals.
+    fs::write(dir.join("task/body.md"), "New review notes\n---\nHello,\n").unwrap();
+    assert_eq!(json(&run(dir, &seal))["ContentSha256"], digest);
+
+    let verify = with(&["manifest", "verify-manifest"], MANIFEST);
+    let uppercase = digest.to_ascii_uppercase();
+    let pinned = |value| [verify.clone(), vec!["--expected-content-sha256", value]].concat();
+    assert_eq!(
+        json(&run(dir, &pinned(&uppercase)))["ContentSha256"],
+        digest
+    );
+    let wrong = "0".repeat(64);
+    assert_target_error(
+        run(dir, &pinned(&wrong)),
+        "does not match the expected digest",
+    );
+    assert_eq!(run(dir, &pinned("bad")).status.code(), Some(252));
+}
+
+#[test]
+fn approval_freshness_is_opt_in_and_metadata_is_validated() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    let seal = with(
+        &["manifest", "seal-manifest", "--approval-note", "approved"],
+        MANIFEST,
+    );
+    let verify = with(&["manifest", "verify-manifest"], MANIFEST);
+    let fresh = [verify.clone(), vec!["--max-approval-age-seconds", "3600"]].concat();
+    for (timestamp, reason) in [
+        ("2000-01-01T00:00:00Z", "approval expired"),
+        (
+            "2999-01-01T00:00:00Z",
+            "approval timestamp is in the future",
+        ),
+    ] {
+        json(&run(
+            dir,
+            &[seal.clone(), vec!["--approved-at", timestamp]].concat(),
+        ));
+        json(&run(dir, &verify));
+        assert_target_error(run(dir, &fresh), reason);
+    }
+    json(&run(dir, &seal));
+    json(&run(dir, &fresh));
+
+    let path = dir.join("task/outbound.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["approval"]["note"] = Value::String(String::new());
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_target_error(run(dir, &verify), "approver and note must be non-empty");
+}
+
+#[test]
+fn debug_logs_do_not_include_the_payload_or_approval_note() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    let output = run(
+        dir,
+        &with(
+            &[
+                "manifest",
+                "seal-manifest",
+                "--debug",
+                "--approval-note",
+                "synthetic private note",
+            ],
+            MANIFEST,
+        ),
+    );
+    json(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("debug: manifest seal-manifest completed"));
+    assert!(!stderr.contains("synthetic private note"));
+}
+
+#[test]
+fn canonical_digest_ignores_json_key_order_but_keeps_recipient_order() {
+    let directory = fixture();
+    let dir = directory.path();
+    let created = json(&run(dir, CREATE));
+    json(&run(
+        dir,
+        &with(
+            &["manifest", "seal-manifest", "--approval-note", "approved"],
+            MANIFEST,
+        ),
+    ));
+
+    let path = dir.join("task/outbound.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut reversed = Value::Object(
+        manifest
+            .as_object()
+            .unwrap()
+            .iter()
+            .rev()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    fs::write(&path, serde_json::to_vec(&reversed).unwrap()).unwrap();
+
+    let verify = with(&["manifest", "verify-manifest"], MANIFEST);
+    assert_eq!(
+        json(&run(dir, &verify))["ContentSha256"],
+        created["ContentSha256"]
+    );
+
+    reversed["to"].as_array_mut().unwrap().reverse();
+    fs::write(&path, serde_json::to_vec(&reversed).unwrap()).unwrap();
+    assert_target_error(run(dir, &verify), "approved content changed");
+}
+
+#[test]
+fn a_parameter_file_is_used_as_literal_data_and_lists_accept_file_values() {
+    let directory = fixture();
+    let dir = directory.path();
+    fs::write(dir.join("context.txt"), "--help").unwrap();
+    fs::write(dir.join("recipient.txt"), "b@example.com").unwrap();
+    let created = json(&run(
+        dir,
+        &[
+            "manifest",
+            "create-manifest",
+            "--manifest-file",
+            "task/outbound.json",
+            "--channel",
+            "email",
+            "--context",
+            "file://context.txt",
+            "--to",
+            "a@example.com",
+            "file://recipient.txt",
+            "c@example.com",
+            "--subject",
+            "Documents",
+            "--body-file",
+            "body.md",
+        ],
+    ));
+    assert_eq!(created["Context"], "--help");
+    assert_eq!(created["Recipients"], 3);
+}

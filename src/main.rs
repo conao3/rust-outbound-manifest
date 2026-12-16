@@ -1,12 +1,13 @@
 mod error;
+mod files;
 mod grammar;
 mod manifest;
 mod output;
 
 use std::{
-    fs,
-    io::Read,
+    io::{self, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -14,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use error::{other, target, Result};
-use manifest::{Channel, NewManifest};
+use manifest::{Channel, NewManifest, VerifyOptions};
 use output::{OutputFormat, Response};
 
 #[derive(Parser)]
@@ -109,6 +110,12 @@ struct VerifyManifestArgs {
     /// Path of a file (or `-` for stdin) whose raw bytes are compared against the approved BodySha256
     #[arg(long, allow_hyphen_values = true, conflicts_with = "actual_body")]
     actual_body_file: Option<PathBuf>,
+    /// Require the content digest stored separately at review time
+    #[arg(long, value_parser = manifest::parse_expected_digest)]
+    expected_content_sha256: Option<String>,
+    /// Reject approvals older than this many seconds or dated in the future
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_approval_age_seconds: Option<u64>,
 }
 
 #[derive(Args)]
@@ -125,6 +132,9 @@ struct SealManifestArgs {
     /// Approval time in RFC 3339 (defaults to now)
     #[arg(long)]
     approved_at: Option<String>,
+    /// Require this digest from the approved review before replacing the seal
+    #[arg(long, value_parser = manifest::parse_expected_digest)]
+    expected_content_sha256: Option<String>,
 }
 
 fn main() {
@@ -153,9 +163,6 @@ fn run() -> Result<()> {
     let mut root = Cli::command();
     root.build();
     let argv = grammar::prepare(&root, std::env::args_os().collect())?;
-    if argv.iter().any(|token| token == "--debug") {
-        eprintln!("debug: argv {:?}", &argv[1..]);
-    }
 
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
@@ -199,6 +206,7 @@ fn run() -> Result<()> {
                 args.approved_by,
                 args.approval_note,
                 args.approved_at,
+                args.expected_content_sha256.as_deref(),
             )?;
             ("seal-manifest", response(&report, None)?)
         }
@@ -207,13 +215,10 @@ fn run() -> Result<()> {
                 (Some(body), None) => Some(body.into_bytes()),
                 (None, Some(path)) => {
                     let bytes = if path == Path::new("-") {
-                        let mut buf = Vec::new();
-                        std::io::stdin()
-                            .read_to_end(&mut buf)
-                            .map_err(|error| target(format!("stdin: {error}")))?;
-                        buf
+                        files::read_bounded(io::stdin().lock(), files::MAX_INPUT_BYTES)
+                            .map_err(|error| target(format!("stdin: {error}")))?
                     } else {
-                        fs::read(&path)
+                        files::read_path(&path)
                             .map_err(|error| target(format!("{}: {error}", path.display())))?
                     };
                     Some(bytes)
@@ -223,15 +228,22 @@ fn run() -> Result<()> {
             };
             let report = manifest::verify(
                 &manifest::load(&args.manifest_file)?,
-                actual_bytes.as_deref(),
+                VerifyOptions {
+                    actual_body: actual_bytes.as_deref(),
+                    expected_digest: args.expected_content_sha256.as_deref(),
+                    max_approval_age: args.max_approval_age_seconds.map(Duration::from_secs),
+                },
             )?;
             let text = report.body.clone();
             ("verify-manifest", response(&report, Some(text))?)
         }
     };
-    print!(
-        "{}",
-        output::render(&grammar::pascal_case(name), response, cli.output)?
-    );
-    Ok(())
+    if cli.debug {
+        eprintln!("debug: manifest {name} completed");
+    }
+    let rendered = output::render(&grammar::pascal_case(name), response, cli.output)?;
+    io::stdout()
+        .lock()
+        .write_all(rendered.as_bytes())
+        .map_err(|error| other(format!("stdout: {error}")))
 }

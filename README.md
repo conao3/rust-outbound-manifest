@@ -93,6 +93,50 @@ outbound-manifest manifest verify-manifest \
 > [!IMPORTANT]
 > `seal-manifest` はユーザー承認を取得する機能ではない。エージェントはユーザーの明示承認なしに実行してはならない。
 
+### Pin the reviewed digest and limit approval age
+
+Save the review's JSON `ContentSha256` at approval time in a trusted place
+separate from the editable manifest. Passing it to `seal-manifest` prevents
+accidentally sealing a draft that changed between review and approval. The same
+option in `verify-manifest` checks against that separately held digest as well
+as the seal in the manifest.
+
+```sh
+# REVIEWED_SHA256 is the digest from the explicitly approved review.
+outbound-manifest manifest seal-manifest \
+  --manifest-file outbound.json \
+  --expected-content-sha256 "$REVIEWED_SHA256" \
+  --approval-note 'Approved in chat'
+
+outbound-manifest manifest verify-manifest \
+  --manifest-file outbound.json \
+  --expected-content-sha256 "$REVIEWED_SHA256" \
+  --max-approval-age-seconds 3600
+```
+
+Both options are opt-in; existing schema-1 content digests and seals are
+unchanged. The age check takes a positive integer and rejects expired approvals
+and timestamps in the future relative to the verifier's clock. A seal is not
+a signature: it does not authenticate the approver, protect the approval
+timestamp from edits, or prevent repeated use. A sender that needs single-use
+approvals must track that state separately.
+
+### Local file safety
+
+Creation validates the draft before publishing a manifest and does not replace
+an existing path. Review and verification return the body bytes from the same
+read used to calculate the digest. Attachments are streamed, and two paths
+that open the same file are rejected. File reads are limited to 16 MiB for the
+manifest, draft body, actual body, and `file://` arguments, and to 1 GiB per
+attachment. Use regular files: the final path component may not be a symlink
+or special file. The documented stdin forms are exempt from the regular-file
+requirement but still subject to the input limit.
+
+Use a trusted directory and protect its parent paths. The CLI does not sandbox
+paths or lock files across commands, and verifies only the bytes it read.
+Use the returned body and ensure the sender consumes the same attachment bytes
+that were verified, rather than mutable files it might reopen later.
+
 ## Commands
 
 AWS CLI と同じ文法 `outbound-manifest [global options] <command> <subcommand> [--parameter value ...]` で入力を受ける。

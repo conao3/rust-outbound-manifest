@@ -1,8 +1,11 @@
-use std::{ffi::OsString, fs};
+use std::{ffi::OsString, io, path::Path};
 
 use clap::{builder::ValueRange, Arg, Command};
 
-use crate::error::{parameter, Result};
+use crate::{
+    error::{parameter, Result},
+    files,
+};
 
 pub fn pascal_case(kebab: &str) -> String {
     kebab
@@ -21,29 +24,21 @@ pub fn pascal_case(kebab: &str) -> String {
 /// reopening `/dev/stdin` fails with `Permission denied` when stdin is a pipe owned by sshd.
 fn read_paramfile(path: &str) -> std::io::Result<String> {
     if matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
-        let mut content = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut content)?;
-        return Ok(content);
+        return files::read_bounded(io::stdin().lock(), files::MAX_INPUT_BYTES)
+            .and_then(files::utf8);
     }
-    fs::read_to_string(path)
+    files::read_path(Path::new(path)).and_then(files::utf8)
 }
 
-fn expand_file_value(token: &str) -> Result<String> {
-    let (prefix, value) = match token.split_once('=') {
-        Some((name, value)) if name.starts_with("--") => (format!("{name}="), value),
-        _ => (String::new(), token),
+fn expand_file_value(value: &str) -> Result<Option<String>> {
+    let Some(path) = value.strip_prefix("file://") else {
+        return Ok(None);
     };
-    match value.strip_prefix("file://") {
-        Some(path) => {
-            let content = read_paramfile(path).map_err(|error| {
-                parameter(format!(
-                    "Error parsing parameter: Unable to load paramfile {value}: {error}"
-                ))
-            })?;
-            Ok(format!("{prefix}{content}"))
-        }
-        None => Ok(token.to_string()),
-    }
+    read_paramfile(path).map(Some).map_err(|error| {
+        parameter(format!(
+            "Error parsing parameter: Unable to load paramfile {value}: {error}"
+        ))
+    })
 }
 
 fn find_long<'a>(command: &'a Command, name: &str) -> Option<&'a Arg> {
@@ -62,55 +57,77 @@ fn value_range(arg: &Arg) -> ValueRange {
     })
 }
 
-/// Expands `file://` values and rewrites a trailing `help` on an operation into `--help`.
+/// Expand file references only in recognized option values, never as CLI syntax.
 pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
-    let mut argv = Vec::new();
-    for token in raw {
-        let token = token
-            .into_string()
-            .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))?;
-        argv.push(if argv.is_empty() {
+    let args = raw
+        .into_iter()
+        .map(|token| {
             token
-        } else {
-            expand_file_value(&token)?
-        });
-    }
-
+                .into_string()
+                .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut args = args.into_iter().peekable();
+    let mut argv: Vec<_> = args.next().into_iter().collect();
     let mut command = root;
-    let mut path = Vec::new();
-    let mut index = 1;
-    while index < argv.len() {
-        let token = argv[index].clone();
+    while let Some(token) = args.next() {
         if token == "--" {
+            argv.push(token);
+            argv.extend(args);
             break;
         }
-        if let Some(name) = token.strip_prefix("--") {
+        if let Some(option) = token.strip_prefix("--") {
+            let (name, inline) = option
+                .split_once('=')
+                .map_or((option, None), |(name, value)| (name, Some(value)));
             if let Some(arg) = find_long(command, name) {
                 let range = value_range(arg);
-                let mut taken = 0;
-                while range.takes_values()
-                    && index + 1 < argv.len()
-                    && taken < range.max_values()
-                    && !argv[index + 1].starts_with("--")
-                    && (range.min_values() > 0
-                        || arg
-                            .get_possible_values()
-                            .iter()
-                            .any(|value| value.matches(&argv[index + 1], false)))
-                {
-                    index += 1;
-                    taken += 1;
+                if range.takes_values() {
+                    let mut taken = 0;
+                    let mut attached = inline.is_some();
+                    let option_index = argv.len();
+                    if let Some(value) = inline {
+                        let value = expand_file_value(value)?.unwrap_or_else(|| value.to_owned());
+                        argv.push(format!("--{name}={value}"));
+                        taken += 1;
+                    } else {
+                        argv.push(token.clone());
+                    }
+                    while taken < range.max_values()
+                        && args.peek().is_some_and(|value| {
+                            value == "-"
+                                || !value.starts_with('-')
+                                || (value != "--" && arg.is_allow_hyphen_values_set())
+                        })
+                    {
+                        let value = args.next().expect("peeked at an argument");
+                        let expanded = expand_file_value(&value)?;
+                        if attached || expanded.is_some() {
+                            // Clap finishes an occurrence at an attached value, so
+                            // remaining list values need their own occurrences.
+                            attached = true;
+                            let value = format!("--{name}={}", expanded.unwrap_or(value));
+                            if taken == 0 {
+                                argv[option_index] = value;
+                            } else {
+                                // List options accept one or more values and can repeat.
+                                argv.push(value);
+                            }
+                        } else {
+                            argv.push(value);
+                        }
+                        taken += 1;
+                    }
+                    continue;
                 }
             }
-        } else if !token.starts_with('-') {
-            if let Some(subcommand) = command.find_subcommand(&token) {
-                command = subcommand;
-                path.push(token);
-            } else if token == "help" && !command.has_subcommands() && !path.is_empty() {
-                argv[index] = "--help".to_string();
-            }
+        } else if let Some(subcommand) = command.find_subcommand(&token) {
+            command = subcommand;
+        } else if token == "help" && !command.has_subcommands() {
+            argv.push("--help".to_string());
+            continue;
         }
-        index += 1;
+        argv.push(token);
     }
     Ok(argv)
 }
