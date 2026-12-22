@@ -4,7 +4,12 @@ version = "0.2.1"
 edition = "2021"
 description = "Seal and verify external-message recipients, bodies, and attachments"
 license = "Apache-2.0"
+homepage = "https://github.com/conao3/rust-outbound-manifest"
 repository = "https://github.com/conao3/rust-outbound-manifest"
+readme = "README.md"
+keywords = ["cli", "manifest", "approval", "sha256", "verification"]
+categories = ["command-line-utilities"]
+exclude = [".claude-dev/", ".github/", "flake.nix", "flake.lock"]
 
 [[bin]]
 name = "outbound-manifest"
@@ -14,12 +19,14 @@ path = "src/main.rs"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 tempfile = "3"
 unicode-width = "0.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 proptest = "1"

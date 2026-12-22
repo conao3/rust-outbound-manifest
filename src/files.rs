@@ -1,3 +1,6 @@
+#[cfg(not(unix))]
+compile_error!("outbound-manifest requires a Unix target (Linux or macOS)");
+
 use std::{
     fs::{self, File, Metadata, OpenOptions, Permissions},
     io::{self, Read},
