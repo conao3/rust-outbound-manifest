@@ -279,4 +279,54 @@ mod tests {
         text(&json!({"Context": "a\tb\nc\rd"}), None, &mut out);
         assert_eq!(out, "a b c d\n");
     }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn flat_cell_strategy() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(|n| Value::Number(n.into())),
+                any::<String>().prop_map(Value::String),
+                prop::collection::vec(any::<String>().prop_map(Value::String), 0..4)
+                    .prop_map(Value::Array),
+            ]
+        }
+
+        fn single_box_value_strategy() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                flat_cell_strategy(),
+                prop::collection::btree_map(any::<String>(), flat_cell_strategy(), 0..6).prop_map(
+                    |entries| {
+                        let map: serde_json::Map<String, Value> = entries.into_iter().collect();
+                        Value::Object(map)
+                    }
+                ),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn table_preserves_constant_width_for_arbitrary_unicode_and_controls(
+                title in any::<String>(),
+                value in single_box_value_strategy(),
+            ) {
+                let mut out = String::new();
+                table(&title, &value, &mut out);
+                prop_assert!(out.ends_with('\n'));
+                prop_assert!(!out.contains('\r'));
+                prop_assert!(!out.contains('\t'));
+                let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
+                prop_assert!(widths.len() >= 3);
+                prop_assert!(
+                    widths.windows(2).all(|pair| pair[0] == pair[1]),
+                    "inconsistent line widths {:?} in:\n{}",
+                    widths,
+                    out
+                );
+            }
+        }
+    }
 }

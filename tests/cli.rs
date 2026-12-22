@@ -25,7 +25,7 @@ fn fixture() -> tempfile::TempDir {
     fs::create_dir(directory.path().join("task")).unwrap();
     fs::write(
         directory.path().join("task/body.md"),
-        "- 判断材料: TODO\n\n---\n\nHello,\n",
+        "- Review notes: TODO\n\n---\n\nHello,\n",
     )
     .unwrap();
     fs::write(directory.path().join("task/doc.pdf"), b"%PDF-1.4 fixture").unwrap();
@@ -81,7 +81,9 @@ fn create_check_review_seal_and_verify() {
     assert!(review.starts_with("# External action review\n"));
     assert!(review.contains("- To: a@example.com, b@example.com\n"));
     assert!(review.contains("\nHello,\n"));
-    assert!(!review.contains("判断材料"));
+    assert!(review.contains("- doc.pdf (16 bytes, sha256:"));
+    assert!(!review.contains('\u{2014}'));
+    assert!(!review.contains("Review notes"));
 
     let unsealed = run(dir, &with(&["manifest", "verify-manifest"], MANIFEST));
     assert_eq!(unsealed.status.code(), Some(254));
@@ -93,7 +95,7 @@ fn create_check_review_seal_and_verify() {
                 "manifest",
                 "seal-manifest",
                 "--approval-note",
-                "chat: 送って",
+                "chat: send it",
             ],
             MANIFEST,
         ),
@@ -104,7 +106,11 @@ fn create_check_review_seal_and_verify() {
     let verified = json(&run(dir, &with(&["manifest", "verify-manifest"], MANIFEST)));
     assert_eq!(verified["Sealed"], true);
 
-    fs::write(dir.join("task/body.md"), "- 判断材料\n\n---\n\nHello!\n").unwrap();
+    fs::write(
+        dir.join("task/body.md"),
+        "- Review notes\n\n---\n\nHello!\n",
+    )
+    .unwrap();
     let changed = run(dir, &with(&["manifest", "verify-manifest"], MANIFEST));
     assert_eq!(changed.status.code(), Some(254));
     assert!(String::from_utf8_lossy(&changed.stderr).contains("approved content changed"));
@@ -171,25 +177,92 @@ fn help_is_available_at_every_level() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("--approval-note"));
 }
 
+fn assert_parameter_error(output: Output, expected_stderr: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(252),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a parameter error must not emit stdout"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(expected_stderr), "{stderr}");
+}
+
 #[test]
 fn syntax_errors_exit_252() {
     let directory = tempfile::tempdir().unwrap();
-    for args in [
-        vec![],
-        vec!["manifest", "check-manifest"],
-        vec!["check", "--manifest", "m.json"],
-        vec![
-            "manifest",
-            "check-manifest",
-            "--manifest-file",
-            "file://missing",
-        ],
-    ] {
-        assert_eq!(
-            run(directory.path(), &args).status.code(),
-            Some(252),
-            "{args:?}"
-        );
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "Usage:"),
+        (&["manifest", "check-manifest"], "--manifest-file"),
+        (
+            &["check", "--manifest", "m.json"],
+            "unrecognized subcommand",
+        ),
+        (
+            &[
+                "manifest",
+                "check-manifest",
+                "--manifest-file",
+                "file://missing",
+            ],
+            "Unable to load paramfile file://missing",
+        ),
+        (
+            &[
+                "manifest",
+                "check-manifest",
+                "--manifest-file",
+                "m.json",
+                "help",
+            ],
+            "unexpected argument 'help'",
+        ),
+        (
+            &["manifest", "seal-manifest", "--typo", "help"],
+            "unexpected argument '--typo'",
+        ),
+        (
+            &[
+                "manifest",
+                "verify-manifest",
+                "--manifest-file",
+                "m.json",
+                "--actual-body-file",
+                "--debug",
+            ],
+            "a value is required for '--actual-body-file",
+        ),
+        (
+            &[
+                "manifest",
+                "seal-manifest",
+                "--manifest-file",
+                "m.json",
+                "--approval-note",
+                "",
+            ],
+            "--approved-by and --approval-note must be non-empty",
+        ),
+        (
+            &[
+                "manifest",
+                "seal-manifest",
+                "--manifest-file",
+                "m.json",
+                "--approval-note",
+                "approved",
+                "--approved-at",
+                "not-rfc3339",
+            ],
+            "--approved-at must be RFC 3339",
+        ),
+    ];
+    for (args, expected_stderr) in cases {
+        assert_parameter_error(run(directory.path(), args), expected_stderr);
     }
 }
 
@@ -294,7 +367,7 @@ fn verify_manifest_outputs_body_and_checks_actual_body() {
                 "manifest",
                 "seal-manifest",
                 "--approval-note",
-                "chat: 送って",
+                "chat: send it",
             ],
             MANIFEST,
         ),
@@ -376,7 +449,7 @@ fn verify_manifest_outputs_body_and_checks_actual_body() {
             "payload.txt",
         ],
     );
-    assert_eq!(conflict.status.code(), Some(252));
+    assert_parameter_error(conflict, "cannot be used with");
 }
 
 #[test]
@@ -525,7 +598,10 @@ fn sealing_can_require_the_digest_from_the_review() {
         run(dir, &pinned(&wrong)),
         "does not match the expected digest",
     );
-    assert_eq!(run(dir, &pinned("bad")).status.code(), Some(252));
+    assert_parameter_error(
+        run(dir, &pinned("bad")),
+        "expected a 64-digit hexadecimal SHA-256 digest",
+    );
 }
 
 #[test]
@@ -581,10 +657,17 @@ fn debug_logs_do_not_include_the_payload_or_approval_note() {
             MANIFEST,
         ),
     );
-    json(&output);
+    let sealed = json(&output);
+    let digest = sealed["ContentSha256"].as_str().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("debug: manifest seal-manifest completed"));
+    assert!(stderr.contains("manifest=task/outbound.json"));
+    assert!(stderr.contains("body_bytes=7"));
+    assert!(stderr.contains("preamble=true"));
+    assert!(stderr.contains(&format!("content_sha256={digest}")));
     assert!(!stderr.contains("synthetic private note"));
+    assert!(!stderr.contains("Hello,"));
+    assert!(!stderr.contains("Review notes"));
 }
 
 #[test]
@@ -653,4 +736,408 @@ fn a_parameter_file_is_used_as_literal_data_and_lists_accept_file_values() {
     ));
     assert_eq!(created["Context"], "--help");
     assert_eq!(created["Recipients"], 3);
+}
+
+#[test]
+fn double_stdin_consumption_exits_252() {
+    let directory = fixture();
+    let dir = directory.path();
+    let created = json(&run(dir, CREATE));
+    let digest = created["ContentSha256"].as_str().unwrap();
+    json(&run(
+        dir,
+        &with(
+            &["manifest", "seal-manifest", "--approval-note", "approved"],
+            MANIFEST,
+        ),
+    ));
+
+    let both_param_and_dash = run_with_socket_stdin(
+        dir,
+        &[
+            "manifest",
+            "verify-manifest",
+            "--manifest-file",
+            "task/outbound.json",
+            "--expected-content-sha256",
+            "file:///dev/stdin",
+            "--actual-body-file",
+            "-",
+        ],
+        digest,
+    );
+    assert_parameter_error(
+        both_param_and_dash,
+        "standard input cannot be read more than once",
+    );
+
+    let two_paramfiles = run_with_socket_stdin(
+        dir,
+        &[
+            "manifest",
+            "create-manifest",
+            "--manifest-file",
+            "task/m2.json",
+            "--channel",
+            "slack",
+            "--context",
+            "file:///dev/stdin",
+            "--subject",
+            "file:///dev/fd/0",
+            "--body-file",
+            "body.md",
+        ],
+        "Slack #ops",
+    );
+    assert_parameter_error(
+        two_paramfiles,
+        "standard input cannot be read more than once",
+    );
+}
+
+#[test]
+fn table_output_renders_aligned_boxes_and_subtables() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    let table_out = run(
+        dir,
+        &with(
+            &["manifest", "check-manifest", "--output", "table"],
+            MANIFEST,
+        ),
+    );
+    assert_eq!(table_out.status.code(), Some(0));
+    let rendered = String::from_utf8(table_out.stdout).unwrap();
+    assert!(rendered.contains("CheckManifest"), "{rendered}");
+    assert!(rendered.contains("Attachments"), "{rendered}");
+    assert!(rendered.contains("doc.pdf"), "{rendered}");
+
+    json(&run(
+        dir,
+        &[
+            "manifest",
+            "create-manifest",
+            "--manifest-file",
+            "task/discord.json",
+            "--channel",
+            "discord",
+            "--context",
+            "Discord #releases",
+            "--to",
+            "@maintainers",
+            "--body-file",
+            "body.md",
+        ],
+    ));
+    let review_table = run(
+        dir,
+        &[
+            "manifest",
+            "review-manifest",
+            "--output",
+            "table",
+            "--manifest-file",
+            "task/discord.json",
+        ],
+    );
+    assert_eq!(review_table.status.code(), Some(0));
+    let review_str = String::from_utf8(review_table.stdout).unwrap();
+    assert!(review_str.contains("None"), "{review_str}");
+    assert!(review_str.contains("@maintainers"), "{review_str}");
+}
+
+#[test]
+fn cc_bcc_non_email_recipients_and_subject_placeholders() {
+    let directory = fixture();
+    let dir = directory.path();
+    let created_cc = json(&run(
+        dir,
+        &[
+            "manifest",
+            "create-manifest",
+            "--manifest-file",
+            "task/cc.json",
+            "--channel",
+            "email",
+            "--context",
+            "Gmail thread",
+            "--to",
+            "a@example.com",
+            "--cc",
+            "b@example.com",
+            "--bcc",
+            "c@example.com",
+            "--subject",
+            "Release packet",
+            "--body-file",
+            "body.md",
+        ],
+    ));
+    assert_eq!(created_cc["Recipients"], 3);
+
+    let created_to_only = json(&run(
+        dir,
+        &[
+            "manifest",
+            "create-manifest",
+            "--manifest-file",
+            "task/to-only.json",
+            "--channel",
+            "email",
+            "--context",
+            "Gmail thread",
+            "--to",
+            "a@example.com",
+            "b@example.com",
+            "--bcc",
+            "c@example.com",
+            "--subject",
+            "Release packet",
+            "--body-file",
+            "body.md",
+        ],
+    ));
+    assert_ne!(
+        created_cc["ContentSha256"],
+        created_to_only["ContentSha256"]
+    );
+
+    let md = String::from_utf8(
+        run(
+            dir,
+            &[
+                "manifest",
+                "review-manifest",
+                "--output",
+                "text",
+                "--manifest-file",
+                "task/cc.json",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert!(md.contains("- Cc: b@example.com\n"), "{md}");
+    assert!(md.contains("- Bcc: c@example.com\n"), "{md}");
+
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "create-manifest",
+                "--manifest-file",
+                "task/bad-subj.json",
+                "--channel",
+                "email",
+                "--context",
+                "Gmail thread",
+                "--to",
+                "a@example.com",
+                "--subject",
+                "Release {{version}}",
+                "--body-file",
+                "body.md",
+            ],
+        ),
+        "(found in subject)",
+    );
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "create-manifest",
+                "--manifest-file",
+                "task/bad-email.json",
+                "--channel",
+                "email",
+                "--context",
+                "Gmail thread",
+                "--to",
+                "a@.com",
+                "--subject",
+                "Release",
+                "--body-file",
+                "body.md",
+            ],
+        ),
+        "invalid email address",
+    );
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "create-manifest",
+                "--manifest-file",
+                "task/dup-slack.json",
+                "--channel",
+                "slack",
+                "--context",
+                "Slack workspace",
+                "--to",
+                "#ops",
+                "--cc",
+                "#ops",
+                "--body-file",
+                "body.md",
+            ],
+        ),
+        "duplicate recipient",
+    );
+}
+
+#[test]
+fn seal_validity_attachment_boundaries_symlink_manifest_and_input_limit() {
+    use std::os::unix::fs::symlink;
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "create-manifest",
+                "--manifest-file",
+                "task/leak.json",
+                "--channel",
+                "slack",
+                "--context",
+                "Slack #ops",
+                "--body-file",
+                "body.md",
+                "--attachments",
+                "body.md",
+            ],
+        ),
+        "cannot be the body file",
+    );
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "create-manifest",
+                "--manifest-file",
+                "task/self.json",
+                "--channel",
+                "slack",
+                "--context",
+                "Slack #ops",
+                "--body-file",
+                "body.md",
+                "--attachments",
+                "self.json",
+            ],
+        ),
+        "self.json",
+    );
+
+    let saved_manifest = fs::read(dir.join("task/outbound.json")).unwrap();
+    let mut self_attach: Value = serde_json::from_slice(&saved_manifest).unwrap();
+    self_attach["attachments"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "path": "outbound.json",
+            "sha256": "0".repeat(64),
+        }));
+    fs::write(
+        dir.join("task/outbound.json"),
+        serde_json::to_vec_pretty(&self_attach).unwrap(),
+    )
+    .unwrap();
+    assert_target_error(
+        run(dir, &with(&["manifest", "check-manifest"], MANIFEST)),
+        "cannot be the manifest file",
+    );
+    fs::write(dir.join("task/outbound.json"), &saved_manifest).unwrap();
+
+    json(&run(
+        dir,
+        &with(
+            &["manifest", "seal-manifest", "--approval-note", "approved"],
+            MANIFEST,
+        ),
+    ));
+    assert_eq!(
+        json(&run(dir, &with(&["manifest", "check-manifest"], MANIFEST)))["Sealed"],
+        true
+    );
+    fs::write(dir.join("task/body.md"), "Updated after seal\n").unwrap();
+    assert_eq!(
+        json(&run(dir, &with(&["manifest", "check-manifest"], MANIFEST)))["Sealed"],
+        false
+    );
+    assert_eq!(
+        json(&run(dir, &with(&["manifest", "review-manifest"], MANIFEST)))["Sealed"],
+        false
+    );
+    assert_target_error(
+        run(dir, &with(&["manifest", "verify-manifest"], MANIFEST)),
+        "re-run review-manifest and seal-manifest",
+    );
+
+    symlink("outbound.json", dir.join("task/link.json")).unwrap();
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "check-manifest",
+                "--manifest-file",
+                "task/link.json",
+            ],
+        ),
+        "not a symlink or special file",
+    );
+
+    fs::write(dir.join("task/body.md"), "\u{FEFF}").unwrap();
+    assert_target_error(
+        run(dir, &with(&["manifest", "check-manifest"], MANIFEST)),
+        "body file is empty",
+    );
+
+    let big_body = fs::File::create(dir.join("task/body.md")).unwrap();
+    big_body.set_len(16 * 1024 * 1024 + 1).unwrap();
+    assert_target_error(
+        run(dir, &with(&["manifest", "check-manifest"], MANIFEST)),
+        "16777216-byte limit",
+    );
+}
+
+#[test]
+fn broken_pipe_on_stdout_exits_zero_silently() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+
+    let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_outbound-manifest"))
+        .current_dir(dir)
+        .args(["manifest", "review-manifest", "--output", "text"])
+        .args(MANIFEST)
+        .stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+            writer,
+        )))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -158,11 +158,30 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<(Vec<String>, bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::{CommandFactory, Parser};
+    use proptest::prelude::*;
+    use std::os::unix::ffi::OsStringExt;
 
     #[test]
     fn pascal_case_joins_kebab_words() {
         assert_eq!(pascal_case("manifest-file"), "ManifestFile");
         assert_eq!(pascal_case("cc"), "Cc");
+    }
+
+    #[test]
+    fn prepare_rejects_non_utf8_arguments() {
+        let mut root = crate::Cli::command();
+        root.build();
+        let err = prepare(
+            &root,
+            vec![
+                OsString::from("outbound-manifest"),
+                OsString::from_vec(vec![0xff]),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 252);
+        assert!(err.message().contains("not UTF-8"));
     }
 
     #[test]
@@ -196,5 +215,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(trailing.last().unwrap(), "help");
+    }
+
+    fn adversarial_value_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "--[a-zA-Z0-9=_/-]{0,24}",
+            "-[a-zA-Z0-9=_/-]{0,24}",
+            "=[a-zA-Z0-9=_/-]{0,24}",
+            "file://[a-zA-Z0-9._/-]{0,24}",
+            Just("help".to_string()),
+            Just("--help".to_string()),
+            Just("--".to_string()),
+            Just("-".to_string()),
+            any::<String>(),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn prepare_treats_file_values_as_literals_without_flag_injection(
+            context_val in adversarial_value_strategy(),
+            recipient_val in adversarial_value_strategy(),
+            inline_eq in any::<bool>(),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx_path = dir.path().join("ctx.txt");
+            let rec_path = dir.path().join("rec.txt");
+            std::fs::write(&ctx_path, &context_val).unwrap();
+            std::fs::write(&rec_path, &recipient_val).unwrap();
+
+            let mut root = crate::Cli::command();
+            root.build();
+
+            let ctx_ref = format!("file://{}", ctx_path.display());
+            let rec_ref = format!("file://{}", rec_path.display());
+            let mut raw = vec![
+                OsString::from("outbound-manifest"),
+                OsString::from("manifest"),
+                OsString::from("create-manifest"),
+                OsString::from("--manifest-file"),
+                OsString::from("m.json"),
+                OsString::from("--channel"),
+                OsString::from("slack"),
+            ];
+            if inline_eq {
+                raw.push(OsString::from(format!("--context={ctx_ref}")));
+            } else {
+                raw.push(OsString::from("--context"));
+                raw.push(OsString::from(ctx_ref));
+            }
+            raw.extend([
+                OsString::from("--to"),
+                OsString::from("first"),
+                OsString::from(rec_ref),
+                OsString::from("third"),
+                OsString::from("--body-file"),
+                OsString::from("body.md"),
+            ]);
+
+            let (argv, stdin_used) = prepare(&root, raw).unwrap();
+            prop_assert!(!stdin_used);
+            let parsed = crate::Cli::try_parse_from(&argv).unwrap();
+            let crate::Command::Manifest(crate::ManifestCommand::Create(args)) = parsed.command else {
+                prop_assert!(false, "unexpected command variant");
+                unreachable!();
+            };
+            prop_assert_eq!(args.context, context_val);
+            prop_assert_eq!(args.to, vec!["first".to_string(), recipient_val, "third".to_string()]);
+        }
     }
 }

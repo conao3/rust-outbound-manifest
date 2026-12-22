@@ -217,4 +217,30 @@ mod tests {
             .to_string()
             .contains("changed while"));
     }
+
+    #[test]
+    fn read_path_detects_oversize_invalid_utf8_and_concurrent_growth() {
+        use std::io::Write;
+        assert_eq!(
+            utf8(vec![0xff, 0xfe]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut opened = RegularFile::open(file.path(), MAX_INPUT_BYTES).unwrap();
+        file.write_all(b"mutated").unwrap();
+        let bytes = read_bounded(&mut opened.file, MAX_INPUT_BYTES).unwrap();
+        assert!(opened
+            .check_after(bytes.len() as u64)
+            .unwrap_err()
+            .to_string()
+            .contains("changed while"));
+
+        let oversize = tempfile::NamedTempFile::new().unwrap();
+        oversize.as_file().set_len(MAX_INPUT_BYTES + 1).unwrap();
+        assert!(read_path(oversize.path())
+            .unwrap_err()
+            .to_string()
+            .contains("16777216-byte limit"));
+    }
 }

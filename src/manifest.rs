@@ -1164,7 +1164,7 @@ mod tests {
         let (directory, path) = fixture();
         let body = directory.path().join("body.md");
         let preamble =
-            "- 宛先: person@example.com\n- 判断材料: TODO 案 A と案 B のどちらにするか\n\n---\n\n";
+            "- Recipient: person@example.com\n- Decision notes: TODO choose option A or option B\n\n---\n\n";
         fs::write(&body, format!("{preamble}Hello,\n")).unwrap();
         let report = check(&load(&path).unwrap()).unwrap();
         assert_eq!(report.body_bytes, "Hello,\n".len() as u64);
@@ -1174,7 +1174,8 @@ mod tests {
         );
 
         approve(&path, report.content_sha256);
-        let raw_with_preamble = "- 宛先: person@example.com\n- 案 A で確定\n\n---\n\nHello,\n";
+        let raw_with_preamble =
+            "- Recipient: person@example.com\n- Confirmed option A\n\n---\n\nHello,\n";
         fs::write(&body, raw_with_preamble).unwrap();
         let verified = verify(
             &load(&path).unwrap(),
@@ -1196,7 +1197,7 @@ mod tests {
         .contains("actual body does not match approved body"));
         fs::write(
             &body,
-            "- 宛先: person@example.com\n- 案 A で確定\n\n---\n\nHello!\n",
+            "- Recipient: person@example.com\n- Confirmed option A\n\n---\n\nHello!\n",
         )
         .unwrap();
         assert!(
@@ -1216,7 +1217,11 @@ mod tests {
     #[test]
     fn a_separator_without_a_body_is_rejected() {
         let (directory, path) = fixture();
-        fs::write(directory.path().join("body.md"), "- 宛先: person\n\n---\n").unwrap();
+        fs::write(
+            directory.path().join("body.md"),
+            "- Recipient: person\n\n---\n",
+        )
+        .unwrap();
         assert!(error_message(check(&load(&path).unwrap()))
             .contains("no content below the `---` separator"));
     }
@@ -1408,5 +1413,212 @@ mod tests {
         let err = check(&load(&path).unwrap()).unwrap_err();
         assert_eq!(err.exit_code(), 254);
         assert!(err.message().contains("body file is empty"));
+    }
+
+    #[test]
+    fn allow_placeholders_crlf_separator_schema_and_empty_attachment_edges() {
+        let (directory, path) = fixture();
+        let dir = directory.path();
+
+        // CRLF `---\r\n` splits preamble cleanly while trailing space `--- \n` does not.
+        fs::write(dir.join("body.md"), "draft notes\r\n---\r\n\r\nHello\r\n").unwrap();
+        let crlf_report = check(&load(&path).unwrap()).unwrap();
+        assert_eq!(crlf_report.body_bytes, "Hello\r\n".len() as u64);
+
+        let unsplit = split_body("note\n--- \nbody\n");
+        assert!(unsplit.preamble.is_none());
+        assert_eq!(unsplit.body, "note\n--- \nbody\n");
+
+        // `[要確認]` and `{{...}}` are rejected by default and accepted when listed in allow_placeholders.
+        fs::write(
+            dir.join("body.md"),
+            "Expression ${{ github.ref }} [要確認]\n",
+        )
+        .unwrap();
+        let unallowed = check(&load(&path).unwrap()).unwrap_err();
+        assert_eq!(unallowed.exit_code(), 254);
+        assert!(unallowed.message().contains("[要確認]"));
+
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["allow_placeholders"] = serde_json::json!(["{{", "}}", "[要確認]"]);
+        fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        assert!(check(&load(&path).unwrap()).is_ok());
+
+        // 0-byte attachment is rejected with 254.
+        fs::write(dir.join("contract.pdf"), b"").unwrap();
+        let empty_att = check(&load(&path).unwrap()).unwrap_err();
+        assert_eq!(empty_att.exit_code(), 254);
+        assert!(empty_att.message().contains("attachment is empty"));
+        fs::write(dir.join("contract.pdf"), b"%PDF-1.4 fixture").unwrap();
+
+        // Unsupported schema != 1 is rejected with 254.
+        raw["schema"] = serde_json::json!(2);
+        fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let bad_schema = check(&load(&path).unwrap()).unwrap_err();
+        assert_eq!(bad_schema.exit_code(), 254);
+        assert!(bad_schema
+            .message()
+            .contains("unsupported manifest schema 2"));
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn non_separator_preamble() -> impl Strategy<Value = String> {
+            prop::collection::vec("[^\n]{0,32}", 1..5)
+                .prop_filter("must not contain a standalone --- line", |lines| {
+                    lines
+                        .iter()
+                        .all(|line| line.trim_end_matches('\r') != "---")
+                })
+                .prop_map(|lines| lines.join("\n"))
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct OwnedCanonical {
+            schema: u32,
+            channel: &'static str,
+            context: String,
+            to: Vec<String>,
+            cc: Vec<String>,
+            bcc: Vec<String>,
+            subject: Option<String>,
+            body_file: String,
+            body_sha256: String,
+            attachments: Vec<(String, String)>,
+        }
+
+        impl OwnedCanonical {
+            fn digest(&self) -> String {
+                let attachments: Vec<CanonicalAttachment<'_>> = self
+                    .attachments
+                    .iter()
+                    .map(|(path, sha)| CanonicalAttachment {
+                        path: Path::new(path),
+                        sha256: sha,
+                    })
+                    .collect();
+                let canonical = CanonicalContent {
+                    schema: self.schema,
+                    channel: self.channel,
+                    context: &self.context,
+                    to: &self.to,
+                    cc: &self.cc,
+                    bcc: &self.bcc,
+                    subject: &self.subject,
+                    body_file: Path::new(&self.body_file),
+                    body_sha256: &self.body_sha256,
+                    attachments,
+                };
+                sha256(&serde_json::to_vec(&canonical).unwrap())
+            }
+        }
+
+        fn owned_canonical_strategy() -> impl Strategy<Value = OwnedCanonical> {
+            (
+                1u32..=2,
+                prop::sample::select(vec!["email", "slack", "discord", "social", "form"]),
+                any::<String>(),
+                prop::collection::vec(any::<String>(), 0..4),
+                prop::collection::vec(any::<String>(), 0..4),
+                prop::collection::vec(any::<String>(), 0..4),
+                prop_oneof![
+                    Just(None),
+                    Just(Some(String::new())),
+                    Just(Some("null".to_string())),
+                    any::<String>().prop_map(Some),
+                ],
+                any::<String>(),
+                "[0-9a-f]{64}",
+                prop::collection::vec((any::<String>(), "[0-9a-f]{64}"), 0..3),
+            )
+                .prop_map(
+                    |(
+                        schema,
+                        channel,
+                        context,
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        body_file,
+                        body_sha256,
+                        attachments,
+                    )| OwnedCanonical {
+                        schema,
+                        channel,
+                        context,
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        body_file,
+                        body_sha256,
+                        attachments,
+                    },
+                )
+        }
+
+        proptest! {
+            #[test]
+            fn split_body_is_invariant_under_preamble_edits(
+                p1 in non_separator_preamble(),
+                p2 in non_separator_preamble(),
+                sep1 in prop::sample::select(vec!["\n---\n", "\r\n---\r\n", "\n---\n\n\r\n"]),
+                sep2 in prop::sample::select(vec!["\n---\n", "\r\n---\r\n", "\n---\r\n\n"]),
+                body in "[^\r\n][\\s\\S]{0,64}",
+            ) {
+                let raw1 = format!("{p1}{sep1}{body}");
+                let raw2 = format!("{p2}{sep2}{body}");
+                let d1 = split_body(&raw1);
+                let d2 = split_body(&raw2);
+                prop_assert!(d1.preamble.is_some());
+                prop_assert!(d2.preamble.is_some());
+                prop_assert_eq!(d1.body, body.as_str());
+                prop_assert_eq!(d1.body, d2.body);
+
+                let no_sep = split_body(&p1);
+                prop_assert!(no_sep.preamble.is_none());
+                prop_assert_eq!(no_sep.body, p1.as_str());
+            }
+
+            #[test]
+            fn canonical_content_is_injective_across_field_boundaries(
+                base in owned_canonical_strategy(),
+                other in owned_canonical_strategy(),
+                extra_recipient in any::<String>(),
+            ) {
+                if base != other {
+                    prop_assert_ne!(base.digest(), other.digest());
+                }
+
+                // Moving a recipient from `to` to `cc` or `bcc` always changes the digest.
+                let mut in_to = base.clone();
+                in_to.to.push(extra_recipient.clone());
+
+                let mut in_cc = base.clone();
+                in_cc.cc.insert(0, extra_recipient.clone());
+
+                let mut in_bcc = base.clone();
+                in_bcc.bcc.insert(0, extra_recipient);
+
+                prop_assert_ne!(in_to.digest(), in_cc.digest());
+                prop_assert_ne!(in_cc.digest(), in_bcc.digest());
+                prop_assert_ne!(in_to.digest(), in_bcc.digest());
+
+                // `subject: None`, `Some("")`, and `Some("null")` never collide.
+                let mut sub_none = base.clone();
+                sub_none.subject = None;
+                let mut sub_empty = base.clone();
+                sub_empty.subject = Some(String::new());
+                let mut sub_null_str = base;
+                sub_null_str.subject = Some("null".to_string());
+
+                prop_assert_ne!(sub_none.digest(), sub_empty.digest());
+                prop_assert_ne!(sub_none.digest(), sub_null_str.digest());
+                prop_assert_ne!(sub_empty.digest(), sub_null_str.digest());
+            }
+        }
     }
 }
