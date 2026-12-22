@@ -336,10 +336,45 @@ fn check_expected_digest(expected: Option<&str>, actual: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn validate_single_line(field: &str, value: &str) -> Result<()> {
+    if let Some(ch) = value
+        .chars()
+        .find(|&ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') || is_bidi_control(ch))
+    {
+        return Err(target(format!(
+            "{field} contains forbidden control or bidirectional character U+{:04X}",
+            ch as u32
+        )));
+    }
+    Ok(())
+}
+
+fn validate_body_chars(body: &str) -> Result<()> {
+    if let Some(ch) = body
+        .chars()
+        .find(|&ch| (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) || is_bidi_control(ch))
+    {
+        return Err(target(format!(
+            "body contains forbidden control or bidirectional character U+{:04X}",
+            ch as u32
+        )));
+    }
+    Ok(())
+}
+
 fn validate_approval(approval: &Approval) -> Result<()> {
     if approval.by.trim().is_empty() || approval.note.trim().is_empty() {
         return Err(target("approval approver and note must be non-empty"));
     }
+    validate_single_line("approval.by", &approval.by)?;
+    validate_single_line("approval.note", &approval.note)?;
     if !is_sha256(&approval.content_sha256) {
         return Err(target(
             "approval content sha256 must be a 64-digit hexadecimal digest",
@@ -392,16 +427,50 @@ fn read_body(loaded: &LoadedManifest) -> Result<LoadedBody> {
 }
 
 fn basic_email_valid(address: &str) -> bool {
-    let mut parts = address.split('@');
-    matches!((parts.next(), parts.next(), parts.next()), (Some(local), Some(domain), None) if !local.is_empty() && domain.contains('.') && !address.chars().any(char::is_whitespace))
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@')
+        || local.is_empty()
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+    {
+        return false;
+    }
+    if address.chars().any(|ch| {
+        ch.is_whitespace()
+            || ch.is_control()
+            || is_bidi_control(ch)
+            || matches!(ch, ',' | ';' | '<' | '>' | '"' | '\\')
+    }) {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels
+            .iter()
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
 }
 
-fn placeholder_hits<'a>(value: &'a str, allow: &[String]) -> Vec<&'a str> {
+fn placeholder_hits(value: &str, allow: &[String]) -> Vec<&'static str> {
     const PATTERNS: [&str; 7] = ["TODO", "TBD", "FIXME", "{{", "}}", "<insert", "[要確認]"];
     PATTERNS
         .into_iter()
-        .filter(|pattern| {
-            value.contains(pattern) && !allow.iter().any(|allowed| allowed == pattern)
+        .filter(|&pattern| {
+            let matched = if pattern == "<insert" {
+                value.to_ascii_lowercase().contains(pattern)
+            } else {
+                value.contains(pattern)
+            };
+            matched
+                && !allow.iter().any(|allowed| {
+                    if pattern == "<insert" {
+                        allowed.eq_ignore_ascii_case(pattern)
+                    } else {
+                        allowed == pattern
+                    }
+                })
         })
         .collect()
 }
@@ -432,10 +501,20 @@ fn evaluate<'a>(
             manifest.schema
         )));
     }
+    validate_single_line("context", &manifest.context)?;
     if manifest.context.trim().is_empty() {
         return Err(target(
             "context must identify the exact thread, channel, account, or form",
         ));
+    }
+    if let Some(subject) = &manifest.subject {
+        validate_single_line("subject", subject)?;
+    }
+    for recipient in manifest.to.iter().chain(&manifest.cc).chain(&manifest.bcc) {
+        validate_single_line("recipient", recipient)?;
+        if recipient.trim().is_empty() {
+            return Err(target("recipient must not be empty"));
+        }
     }
     if matches!(manifest.channel, Channel::Email) {
         if manifest.to.is_empty() {
@@ -452,6 +531,17 @@ fn evaluate<'a>(
             }
         }
     }
+    let mut seen_recipients = HashSet::new();
+    for recipient in manifest.to.iter().chain(&manifest.cc).chain(&manifest.bcc) {
+        let key = if matches!(manifest.channel, Channel::Email) {
+            recipient.to_ascii_lowercase()
+        } else {
+            recipient.clone()
+        };
+        if !seen_recipients.insert(key) {
+            return Err(target(format!("duplicate recipient: {recipient}")));
+        }
+    }
     if let Some(approval) = &manifest.approval {
         validate_approval(approval)?;
     }
@@ -466,16 +556,45 @@ fn evaluate<'a>(
             manifest.body_file.display()
         )));
     }
-    let mut hits = placeholder_hits(&body, &manifest.allow_placeholders);
-    if let Some(subject) = &manifest.subject {
-        hits.extend(placeholder_hits(subject, &manifest.allow_placeholders));
+    validate_body_chars(&body)?;
+
+    let mut locations = Vec::new();
+    let mut hits = Vec::new();
+    let mut collect_hits = |location: &'static str, field_hits: Vec<&'static str>| {
+        if !field_hits.is_empty() {
+            if !locations.contains(&location) {
+                locations.push(location);
+            }
+            hits.extend(field_hits);
+        }
+    };
+    collect_hits(
+        "context",
+        placeholder_hits(&manifest.context, &manifest.allow_placeholders),
+    );
+    for recipient in manifest.to.iter().chain(&manifest.cc).chain(&manifest.bcc) {
+        collect_hits(
+            "recipients",
+            placeholder_hits(recipient, &manifest.allow_placeholders),
+        );
     }
+    if let Some(subject) = &manifest.subject {
+        collect_hits(
+            "subject",
+            placeholder_hits(subject, &manifest.allow_placeholders),
+        );
+    }
+    collect_hits(
+        "body",
+        placeholder_hits(&body, &manifest.allow_placeholders),
+    );
     if !hits.is_empty() {
         hits.sort_unstable();
         hits.dedup();
         return Err(target(format!(
-            "unresolved placeholder(s): {}",
-            hits.join(", ")
+            "unresolved placeholder(s): {} (found in {}); remove or replace them before sealing",
+            hits.join(", "),
+            locations.join(", ")
         )));
     }
 
@@ -606,6 +725,8 @@ pub fn seal(
             "--approved-by and --approval-note must be non-empty",
         ));
     }
+    validate_single_line("approved_by", &approved_by)?;
+    validate_single_line("approval_note", &approval_note)?;
     let approved_at = match approved_at {
         Some(value) => DateTime::parse_from_rfc3339(&value)
             .map_err(|_| parameter("--approved-at must be RFC 3339"))?
@@ -678,18 +799,18 @@ fn check_approval_age(
 
 pub fn verify(loaded: &LoadedManifest, options: VerifyOptions<'_>) -> Result<VerifyReport> {
     let Snapshot { report, body } = snapshot(loaded)?;
-    let approval = loaded
-        .manifest
-        .approval
-        .as_ref()
-        .ok_or_else(|| target("manifest is not sealed by an explicit user approval"))?;
+    let approval = loaded.manifest.approval.as_ref().ok_or_else(|| {
+        target(
+            "manifest is not sealed by an explicit user approval; run review-manifest, obtain user approval, and run seal-manifest",
+        )
+    })?;
     validate_approval(approval)?;
     if !approval
         .content_sha256
         .eq_ignore_ascii_case(&report.content_sha256)
     {
         return Err(target(format!(
-            "approved content changed: sealed {}, current {}",
+            "approved content changed: sealed {}, current {}; re-run review-manifest and seal-manifest after fresh approval",
             approval.content_sha256, report.content_sha256
         )));
     }
@@ -1090,5 +1211,83 @@ mod tests {
         assert!(err_manifest
             .message()
             .contains("cannot be the manifest file"));
+    }
+
+    #[test]
+    fn metadata_and_body_reject_control_bidi_invalid_emails_duplicates_and_placeholders() {
+        let (directory, path) = fixture();
+        let dir = directory.path();
+
+        for bad_email in [
+            "a@.",
+            "a@.com",
+            "a@example.",
+            "a@b..c",
+            "a@b.com;x",
+            "<a@b.com>",
+            "Alice <a@b.com>",
+            ".a@example.com",
+            "a@example.-com",
+        ] {
+            assert!(!basic_email_valid(bad_email), "{bad_email}");
+        }
+        assert!(basic_email_valid("person+tag@sub.example.co.jp"));
+
+        let base_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let assert_invalid_json = |mutate: &dyn Fn(&mut serde_json::Value), expected: &str| {
+            let mut value = base_json.clone();
+            mutate(&mut value);
+            fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+            let err = check(&load(&path).unwrap()).unwrap_err();
+            assert_eq!(err.exit_code(), 254, "expected 254 for {expected}");
+            assert!(
+                err.message().contains(expected),
+                "expected {expected:?} in {:?}",
+                err.message()
+            );
+        };
+
+        assert_invalid_json(
+            &|v| v["subject"] = serde_json::json!("Line 1\nBcc: attacker@example.com"),
+            "subject contains forbidden control",
+        );
+        assert_invalid_json(
+            &|v| v["context"] = serde_json::json!("Thread\r\n- To: spoof@example.com"),
+            "context contains forbidden control",
+        );
+        assert_invalid_json(
+            &|v| v["context"] = serde_json::json!("Thread \u{202E}spoof"),
+            "context contains forbidden control",
+        );
+        assert_invalid_json(
+            &|v| v["cc"] = serde_json::json!(["PERSON@example.com"]),
+            "duplicate recipient",
+        );
+        assert_invalid_json(
+            &|v| {
+                v["channel"] = serde_json::json!("slack");
+                v["to"] = serde_json::json!(["   "]);
+            },
+            "recipient must not be empty",
+        );
+        assert_invalid_json(
+            &|v| v["to"] = serde_json::json!(["TODO@example.com"]),
+            "(found in recipients)",
+        );
+
+        // Restore valid manifest and test body ANSI/BiDi and case-insensitive <INSERT ...>.
+        fs::write(&path, serde_json::to_vec_pretty(&base_json).unwrap()).unwrap();
+        fs::write(dir.join("body.md"), "Hello \x1b[31mred\x1b[0m\n").unwrap();
+        assert_eq!(check(&load(&path).unwrap()).unwrap_err().exit_code(), 254);
+
+        fs::write(dir.join("body.md"), "Hello \u{2066}hidden\u{2069}\n").unwrap();
+        assert_eq!(check(&load(&path).unwrap()).unwrap_err().exit_code(), 254);
+
+        fs::write(dir.join("body.md"), "Hello <INSERT name>\n").unwrap();
+        let placeholder_err = check(&load(&path).unwrap()).unwrap_err();
+        assert_eq!(placeholder_err.exit_code(), 254);
+        assert!(placeholder_err.message().contains("(found in body)"));
+        assert!(placeholder_err.message().contains("before sealing"));
     }
 }
