@@ -14,7 +14,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 
-use error::{other, target, Result};
+use error::{other, parameter, target, Result};
 use manifest::{Channel, NewManifest, VerifyOptions};
 use output::{OutputFormat, Response};
 
@@ -108,7 +108,7 @@ struct VerifyManifestArgs {
     #[arg(long, allow_hyphen_values = true, conflicts_with = "actual_body_file")]
     actual_body: Option<String>,
     /// Path of a file (or `-` for stdin) whose raw bytes are compared against the approved BodySha256
-    #[arg(long, allow_hyphen_values = true, conflicts_with = "actual_body")]
+    #[arg(long, conflicts_with = "actual_body")]
     actual_body_file: Option<PathBuf>,
     /// Require the content digest stored separately at review time
     #[arg(long, value_parser = manifest::parse_expected_digest)]
@@ -141,7 +141,7 @@ fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("error: {error}");
+            let _ = writeln!(io::stderr(), "error: {error}");
             error.exit_code()
         }
     };
@@ -162,7 +162,7 @@ fn response<T: Serialize>(report: &T, text: Option<String>) -> Result<Response> 
 fn run() -> Result<()> {
     let mut root = Cli::command();
     root.build();
-    let argv = grammar::prepare(&root, std::env::args_os().collect())?;
+    let (argv, stdin_consumed) = grammar::prepare(&root, std::env::args_os().collect())?;
 
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
@@ -174,9 +174,9 @@ fn run() -> Result<()> {
     };
 
     let Command::Manifest(command) = cli.command;
-    let (name, response) = match command {
+    let (name, response, debug) = match command {
         ManifestCommand::Create(args) => {
-            let report = manifest::create(
+            let (report, debug) = manifest::create_with_debug(
                 &args.manifest_file,
                 NewManifest {
                     channel: args.channel,
@@ -189,32 +189,39 @@ fn run() -> Result<()> {
                     attachments: args.attachments,
                 },
             )?;
-            ("create-manifest", response(&report, None)?)
+            ("create-manifest", response(&report, None)?, debug)
         }
         ManifestCommand::Check(args) => {
-            let report = manifest::check(&manifest::load(&args.manifest_file)?)?;
-            ("check-manifest", response(&report, None)?)
+            let (report, debug) =
+                manifest::check_with_debug(&manifest::load(&args.manifest_file)?)?;
+            ("check-manifest", response(&report, None)?, debug)
         }
         ManifestCommand::Review(args) => {
-            let report = manifest::review(&manifest::load(&args.manifest_file)?)?;
+            let (report, debug) =
+                manifest::review_with_debug(&manifest::load(&args.manifest_file)?)?;
             let text = report.to_markdown();
-            ("review-manifest", response(&report, Some(text))?)
+            ("review-manifest", response(&report, Some(text))?, debug)
         }
         ManifestCommand::Seal(args) => {
-            let report = manifest::seal(
+            let (report, debug) = manifest::seal_with_debug(
                 &args.manifest_file,
                 args.approved_by,
                 args.approval_note,
                 args.approved_at,
                 args.expected_content_sha256.as_deref(),
             )?;
-            ("seal-manifest", response(&report, None)?)
+            ("seal-manifest", response(&report, None)?, debug)
         }
         ManifestCommand::Verify(args) => {
             let actual_bytes = match (args.actual_body, args.actual_body_file) {
                 (Some(body), None) => Some(body.into_bytes()),
                 (None, Some(path)) => {
                     let bytes = if path == Path::new("-") {
+                        if stdin_consumed {
+                            return Err(parameter(
+                                "Error parsing parameter: standard input cannot be read more than once in a single command",
+                            ));
+                        }
                         files::read_bounded(io::stdin().lock(), files::MAX_INPUT_BYTES)
                             .map_err(|error| target(format!("stdin: {error}")))?
                     } else {
@@ -226,7 +233,7 @@ fn run() -> Result<()> {
                 (None, None) => None,
                 (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
             };
-            let report = manifest::verify(
+            let (report, debug) = manifest::verify_with_debug(
                 &manifest::load(&args.manifest_file)?,
                 VerifyOptions {
                     actual_body: actual_bytes.as_deref(),
@@ -235,15 +242,23 @@ fn run() -> Result<()> {
                 },
             )?;
             let text = report.body.clone();
-            ("verify-manifest", response(&report, Some(text))?)
+            ("verify-manifest", response(&report, Some(text))?, debug)
         }
     };
     if cli.debug {
-        eprintln!("debug: manifest {name} completed");
+        let _ = writeln!(
+            io::stderr(),
+            "debug: manifest {name} completed (manifest={}, body_bytes={}, preamble={}, content_sha256={})",
+            debug.manifest_file.display(),
+            debug.body_bytes,
+            debug.has_preamble,
+            debug.content_sha256
+        );
     }
     let rendered = output::render(&grammar::pascal_case(name), response, cli.output)?;
-    io::stdout()
-        .lock()
-        .write_all(rendered.as_bytes())
-        .map_err(|error| other(format!("stdout: {error}")))
+    match io::stdout().lock().write_all(rendered.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(other(format!("stdout: {error}"))),
+    }
 }

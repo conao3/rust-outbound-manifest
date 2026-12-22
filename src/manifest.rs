@@ -140,7 +140,7 @@ impl ReviewReport {
         }
         for attachment in &self.attachments {
             out.push_str(&format!(
-                "- {} — {} bytes — sha256:{}\n",
+                "- {} ({} bytes, sha256:{})\n",
                 attachment.path.display(),
                 attachment.bytes,
                 attachment.sha256
@@ -148,6 +148,14 @@ impl ReviewReport {
         }
         out
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct DebugSummary {
+    pub manifest_file: PathBuf,
+    pub body_bytes: u64,
+    pub has_preamble: bool,
+    pub content_sha256: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,6 +211,18 @@ struct CanonicalAttachment<'a> {
 struct Snapshot {
     report: CheckReport,
     body: String,
+    has_preamble: bool,
+}
+
+impl Snapshot {
+    fn debug_summary(&self) -> DebugSummary {
+        DebugSummary {
+            manifest_file: self.report.manifest_file.clone(),
+            body_bytes: self.report.body_bytes,
+            has_preamble: self.has_preamble,
+            content_sha256: self.report.content_sha256.clone(),
+        }
+    }
 }
 
 struct BodyDocument<'a> {
@@ -228,7 +248,12 @@ pub struct NewManifest {
     pub attachments: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 pub fn create(path: &Path, input: NewManifest) -> Result<CheckReport> {
+    create_with_debug(path, input).map(|(report, _)| report)
+}
+
+pub fn create_with_debug(path: &Path, input: NewManifest) -> Result<(CheckReport, DebugSummary)> {
     match fs::symlink_metadata(path) {
         Ok(_) => return Err(target(format!("{} already exists", path.display()))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -264,7 +289,8 @@ pub fn create(path: &Path, input: NewManifest) -> Result<CheckReport> {
         })
         .collect();
     atomic_write_json(path, &loaded.manifest, WriteMode::Create)?;
-    Ok(snapshot.report)
+    let debug = snapshot.debug_summary();
+    Ok((snapshot.report, debug))
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -369,8 +395,18 @@ fn validate_body_chars(body: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_effectively_empty(value: &str) -> bool {
+    value.chars().all(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}'
+            )
+    })
+}
+
 fn validate_approval(approval: &Approval) -> Result<()> {
-    if approval.by.trim().is_empty() || approval.note.trim().is_empty() {
+    if is_effectively_empty(&approval.by) || is_effectively_empty(&approval.note) {
         return Err(target("approval approver and note must be non-empty"));
     }
     validate_single_line("approval.by", &approval.by)?;
@@ -386,6 +422,7 @@ fn validate_approval(approval: &Approval) -> Result<()> {
 struct LoadedBody {
     text: String,
     identity: (u64, u64),
+    has_preamble: bool,
 }
 
 fn split_body(raw: &str) -> BodyDocument<'_> {
@@ -414,7 +451,7 @@ fn read_body(loaded: &LoadedManifest) -> Result<LoadedBody> {
         files::read_path_with_meta(&body_path).map_err(|error| path_error(&body_path, error))?;
     let raw = files::utf8(raw_bytes).map_err(|error| path_error(&body_path, error))?;
     let document = split_body(&raw);
-    if document.body.trim().is_empty() {
+    if is_effectively_empty(document.body) {
         return Err(target(match document.preamble {
             Some(_) => "body file has no content below the `---` separator",
             None => "body file is empty",
@@ -423,6 +460,7 @@ fn read_body(loaded: &LoadedManifest) -> Result<LoadedBody> {
     Ok(LoadedBody {
         text: document.body.to_string(),
         identity: stamp.identity(),
+        has_preamble: document.preamble.is_some(),
     })
 }
 
@@ -475,8 +513,15 @@ fn placeholder_hits(value: &str, allow: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn check(loaded: &LoadedManifest) -> Result<CheckReport> {
-    Ok(snapshot(loaded)?.report)
+    check_with_debug(loaded).map(|(report, _)| report)
+}
+
+pub fn check_with_debug(loaded: &LoadedManifest) -> Result<(CheckReport, DebugSummary)> {
+    let snapshot = snapshot(loaded)?;
+    let debug = snapshot.debug_summary();
+    Ok((snapshot.report, debug))
 }
 
 fn snapshot(loaded: &LoadedManifest) -> Result<Snapshot> {
@@ -502,7 +547,7 @@ fn evaluate<'a>(
         )));
     }
     validate_single_line("context", &manifest.context)?;
-    if manifest.context.trim().is_empty() {
+    if is_effectively_empty(&manifest.context) {
         return Err(target(
             "context must identify the exact thread, channel, account, or form",
         ));
@@ -512,7 +557,7 @@ fn evaluate<'a>(
     }
     for recipient in manifest.to.iter().chain(&manifest.cc).chain(&manifest.bcc) {
         validate_single_line("recipient", recipient)?;
-        if recipient.trim().is_empty() {
+        if is_effectively_empty(recipient) {
             return Err(target("recipient must not be empty"));
         }
     }
@@ -522,13 +567,17 @@ fn evaluate<'a>(
                 "email manifest requires at least one recipient in `to`",
             ));
         }
-        if manifest.subject.as_deref().unwrap_or("").trim().is_empty() {
+        if manifest.subject.as_deref().is_none_or(is_effectively_empty) {
             return Err(target("email manifest requires a non-empty subject"));
         }
         for address in manifest.to.iter().chain(&manifest.cc).chain(&manifest.bcc) {
             if !basic_email_valid(address) {
                 return Err(target(format!("invalid email address: {address}")));
             }
+        }
+    } else if let Some(subject) = &manifest.subject {
+        if is_effectively_empty(subject) {
+            return Err(target("subject must not be empty"));
         }
     }
     let mut seen_recipients = HashSet::new();
@@ -549,6 +598,7 @@ fn evaluate<'a>(
     let LoadedBody {
         text: body,
         identity: body_identity,
+        has_preamble,
     } = read_body(loaded)?;
     if Some(body_identity) == manifest_identity {
         return Err(target(format!(
@@ -691,28 +741,43 @@ fn evaluate<'a>(
         content_sha256,
         sealed,
     };
-    Ok(Snapshot { report, body })
-}
-
-pub fn review(loaded: &LoadedManifest) -> Result<ReviewReport> {
-    let Snapshot { report, body } = snapshot(loaded)?;
-    let manifest = &loaded.manifest;
-    Ok(ReviewReport {
-        manifest_file: report.manifest_file,
-        channel: report.channel,
-        context: report.context,
-        to: manifest.to.clone(),
-        cc: manifest.cc.clone(),
-        bcc: manifest.bcc.clone(),
-        subject: manifest.subject.clone(),
-        body_file: manifest.body_file.clone(),
+    Ok(Snapshot {
+        report,
         body,
-        attachments: report.attachments,
-        content_sha256: report.content_sha256,
-        sealed: report.sealed,
+        has_preamble,
     })
 }
 
+#[cfg(test)]
+pub fn review(loaded: &LoadedManifest) -> Result<ReviewReport> {
+    review_with_debug(loaded).map(|(report, _)| report)
+}
+
+pub fn review_with_debug(loaded: &LoadedManifest) -> Result<(ReviewReport, DebugSummary)> {
+    let snapshot = snapshot(loaded)?;
+    let debug = snapshot.debug_summary();
+    let Snapshot { report, body, .. } = snapshot;
+    let manifest = &loaded.manifest;
+    Ok((
+        ReviewReport {
+            manifest_file: report.manifest_file,
+            channel: report.channel,
+            context: report.context,
+            to: manifest.to.clone(),
+            cc: manifest.cc.clone(),
+            bcc: manifest.bcc.clone(),
+            subject: manifest.subject.clone(),
+            body_file: manifest.body_file.clone(),
+            body,
+            attachments: report.attachments,
+            content_sha256: report.content_sha256,
+            sealed: report.sealed,
+        },
+        debug,
+    ))
+}
+
+#[cfg(test)]
 pub fn seal(
     path: &Path,
     approved_by: String,
@@ -720,7 +785,24 @@ pub fn seal(
     approved_at: Option<String>,
     expected_digest: Option<&str>,
 ) -> Result<SealReport> {
-    if approved_by.trim().is_empty() || approval_note.trim().is_empty() {
+    seal_with_debug(
+        path,
+        approved_by,
+        approval_note,
+        approved_at,
+        expected_digest,
+    )
+    .map(|(report, _)| report)
+}
+
+pub fn seal_with_debug(
+    path: &Path,
+    approved_by: String,
+    approval_note: String,
+    approved_at: Option<String>,
+    expected_digest: Option<&str>,
+) -> Result<(SealReport, DebugSummary)> {
+    if is_effectively_empty(&approved_by) || is_effectively_empty(&approval_note) {
         return Err(parameter(
             "--approved-by and --approval-note must be non-empty",
         ));
@@ -749,8 +831,10 @@ fn seal_loaded(
     approval_note: String,
     approved_at: DateTime<Utc>,
     expected_digest: Option<&str>,
-) -> Result<SealReport> {
-    let report = check(&loaded)?;
+) -> Result<(SealReport, DebugSummary)> {
+    let snapshot = snapshot(&loaded)?;
+    let debug = snapshot.debug_summary();
+    let report = snapshot.report;
     check_expected_digest(expected_digest, &report.content_sha256)?;
     let stamp = loaded
         .stamp
@@ -763,13 +847,16 @@ fn seal_loaded(
         content_sha256: report.content_sha256.clone(),
     });
     atomic_write_json(&loaded.path, &loaded.manifest, WriteMode::Replace(stamp))?;
-    Ok(SealReport {
-        manifest_file: loaded.path,
-        approved_by,
-        approved_at: approved_at.to_rfc3339(),
-        approval_note,
-        content_sha256: report.content_sha256,
-    })
+    Ok((
+        SealReport {
+            manifest_file: loaded.path,
+            approved_by,
+            approved_at: approved_at.to_rfc3339(),
+            approval_note,
+            content_sha256: report.content_sha256,
+        },
+        debug,
+    ))
 }
 
 #[derive(Default)]
@@ -797,8 +884,18 @@ fn check_approval_age(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn verify(loaded: &LoadedManifest, options: VerifyOptions<'_>) -> Result<VerifyReport> {
-    let Snapshot { report, body } = snapshot(loaded)?;
+    verify_with_debug(loaded, options).map(|(report, _)| report)
+}
+
+pub fn verify_with_debug(
+    loaded: &LoadedManifest,
+    options: VerifyOptions<'_>,
+) -> Result<(VerifyReport, DebugSummary)> {
+    let snapshot = snapshot(loaded)?;
+    let debug = snapshot.debug_summary();
+    let Snapshot { report, body, .. } = snapshot;
     let approval = loaded.manifest.approval.as_ref().ok_or_else(|| {
         target(
             "manifest is not sealed by an explicit user approval; run review-manifest, obtain user approval, and run seal-manifest",
@@ -831,23 +928,26 @@ pub fn verify(loaded: &LoadedManifest, options: VerifyOptions<'_>) -> Result<Ver
         }
     }
     let manifest = &loaded.manifest;
-    Ok(VerifyReport {
-        manifest_file: report.manifest_file,
-        channel: report.channel,
-        context: report.context,
-        to: manifest.to.clone(),
-        cc: manifest.cc.clone(),
-        bcc: manifest.bcc.clone(),
-        subject: manifest.subject.clone(),
-        recipients: report.recipients,
-        body_bytes: report.body_bytes,
-        body_sha256: report.body_sha256,
-        body,
-        attachments: report.attachments,
-        content_sha256: report.content_sha256,
-        sealed: report.sealed,
-        actual_body_verified: options.actual_body.is_some(),
-    })
+    Ok((
+        VerifyReport {
+            manifest_file: report.manifest_file,
+            channel: report.channel,
+            context: report.context,
+            to: manifest.to.clone(),
+            cc: manifest.cc.clone(),
+            bcc: manifest.bcc.clone(),
+            subject: manifest.subject.clone(),
+            recipients: report.recipients,
+            body_bytes: report.body_bytes,
+            body_sha256: report.body_sha256,
+            body,
+            attachments: report.attachments,
+            content_sha256: report.content_sha256,
+            sealed: report.sealed,
+            actual_body_verified: options.actual_body.is_some(),
+        },
+        debug,
+    ))
 }
 
 enum WriteMode<'a> {
@@ -1289,5 +1389,24 @@ mod tests {
         assert_eq!(placeholder_err.exit_code(), 254);
         assert!(placeholder_err.message().contains("(found in body)"));
         assert!(placeholder_err.message().contains("before sealing"));
+    }
+
+    #[test]
+    fn review_markdown_uses_ascii_attachment_format_and_bom_only_body_is_rejected() {
+        let (directory, path) = fixture();
+        let markdown = review(&load(&path).unwrap()).unwrap().to_markdown();
+        assert!(
+            markdown.contains("- contract.pdf (16 bytes, sha256:"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains('\u{2014}'));
+        assert!(!markdown.contains('\u{30FB}'));
+        assert!(!markdown.contains('\u{00B7}'));
+
+        // 3-byte UTF-8 BOM only body file is rejected with 254.
+        fs::write(directory.path().join("body.md"), "\u{FEFF}").unwrap();
+        let err = check(&load(&path).unwrap()).unwrap_err();
+        assert_eq!(err.exit_code(), 254);
+        assert!(err.message().contains("body file is empty"));
     }
 }
