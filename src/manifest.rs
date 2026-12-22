@@ -214,6 +214,7 @@ pub struct LoadedManifest {
     path: PathBuf,
     base: PathBuf,
     manifest: Manifest,
+    stamp: Option<files::FileStamp>,
 }
 
 pub struct NewManifest {
@@ -266,15 +267,27 @@ pub fn create(path: &Path, input: NewManifest) -> Result<CheckReport> {
     Ok(snapshot.report)
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 impl LoadedManifest {
     fn new(path: &Path, manifest: Manifest) -> Self {
         Self {
             path: path.to_path_buf(),
-            base: path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf(),
+            base: parent_dir(path).to_path_buf(),
             manifest,
+            stamp: None,
+        }
+    }
+
+    fn with_stamp(path: &Path, manifest: Manifest, stamp: files::FileStamp) -> Self {
+        Self {
+            stamp: Some(stamp),
+            ..Self::new(path, manifest)
         }
     }
 }
@@ -284,9 +297,9 @@ fn path_error(path: &Path, error: impl std::fmt::Display) -> crate::error::Error
 }
 
 pub fn load(path: &Path) -> Result<LoadedManifest> {
-    let raw = files::read_path(path).map_err(|error| path_error(path, error))?;
+    let (raw, stamp) = files::read_path_with_meta(path).map_err(|error| path_error(path, error))?;
     let manifest = serde_json::from_slice(&raw).map_err(|error| path_error(path, error))?;
-    Ok(LoadedManifest::new(path, manifest))
+    Ok(LoadedManifest::with_stamp(path, manifest, stamp))
 }
 
 fn resolve(base: &Path, path: &Path) -> PathBuf {
@@ -542,18 +555,38 @@ pub fn seal(
             .with_timezone(&Utc),
         None => Utc::now(),
     };
-    let mut loaded = load(path)?;
+    let loaded = load(path)?;
+    seal_loaded(
+        loaded,
+        approved_by,
+        approval_note,
+        approved_at,
+        expected_digest,
+    )
+}
+
+fn seal_loaded(
+    mut loaded: LoadedManifest,
+    approved_by: String,
+    approval_note: String,
+    approved_at: DateTime<Utc>,
+    expected_digest: Option<&str>,
+) -> Result<SealReport> {
     let report = check(&loaded)?;
     check_expected_digest(expected_digest, &report.content_sha256)?;
+    let stamp = loaded
+        .stamp
+        .as_ref()
+        .ok_or_else(|| other("loaded manifest is missing its file metadata stamp"))?;
     loaded.manifest.approval = Some(Approval {
         by: approved_by.clone(),
         approved_at,
         note: approval_note.clone(),
         content_sha256: report.content_sha256.clone(),
     });
-    atomic_write_json(path, &loaded.manifest, WriteMode::Replace)?;
+    atomic_write_json(&loaded.path, &loaded.manifest, WriteMode::Replace(stamp))?;
     Ok(SealReport {
-        manifest_file: path.to_path_buf(),
+        manifest_file: loaded.path,
         approved_by,
         approved_at: approved_at.to_rfc3339(),
         approval_note,
@@ -643,16 +676,13 @@ pub fn verify(loaded: &LoadedManifest, options: VerifyOptions<'_>) -> Result<Ver
     })
 }
 
-enum WriteMode {
+enum WriteMode<'a> {
     Create,
-    Replace,
+    Replace(&'a files::FileStamp),
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T, mode: WriteMode) -> Result<()> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T, mode: WriteMode<'_>) -> Result<()> {
+    let parent = parent_dir(path);
     fs::create_dir_all(parent).map_err(|error| path_error(parent, error))?;
     let mut encoded = serde_json::to_vec_pretty(value).map_err(|error| other(error.to_string()))?;
     encoded.push(b'\n');
@@ -665,13 +695,28 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T, mode: WriteMode) -> R
     }
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(|error| path_error(parent, error))?;
+    if let WriteMode::Replace(stamp) = mode {
+        temporary
+            .as_file()
+            .set_permissions(stamp.permissions().clone())
+            .map_err(|error| path_error(path, error))?;
+    }
     temporary
         .write_all(&encoded)
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| path_error(path, error))?;
     let persisted = match mode {
         WriteMode::Create => temporary.persist_noclobber(path),
-        WriteMode::Replace => temporary.persist(path),
+        WriteMode::Replace(stamp) => {
+            let current = fs::symlink_metadata(path).map_err(|error| path_error(path, error))?;
+            if !stamp.matches_metadata(&current) {
+                return Err(target(format!(
+                    "{}: manifest changed while it was being sealed",
+                    path.display()
+                )));
+            }
+            temporary.persist(path)
+        }
     };
     persisted.map_err(|error| {
         if error.error.kind() == io::ErrorKind::AlreadyExists {
@@ -680,6 +725,9 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T, mode: WriteMode) -> R
             path_error(path, error.error)
         }
     })?;
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| path_error(parent, error))?;
     Ok(())
 }
 
@@ -722,7 +770,52 @@ mod tests {
             note: "approved in chat".to_string(),
             content_sha256,
         });
-        atomic_write_json(path, &loaded.manifest, WriteMode::Replace).unwrap();
+        let stamp = loaded.stamp.as_ref().unwrap();
+        atomic_write_json(path, &loaded.manifest, WriteMode::Replace(stamp)).unwrap();
+    }
+
+    #[test]
+    fn loaded_manifest_uses_dot_for_bare_filename() {
+        let (_directory, path) = fixture();
+        let manifest: Manifest = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let loaded = LoadedManifest::new(Path::new("m.json"), manifest);
+        assert_eq!(loaded.base, Path::new("."));
+    }
+
+    #[test]
+    fn seal_preserves_permissions_and_rejects_concurrent_modification() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, path) = fixture();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        seal(
+            &path,
+            "user".to_string(),
+            "approved".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        let loaded = load(&path).unwrap();
+        let mut tampered: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        tampered["context"] = serde_json::Value::String("Gmail sender@example.com / other".into());
+        let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
+        fs::write(&path, &tampered_bytes).unwrap();
+
+        let error = seal_loaded(
+            loaded,
+            "user".to_string(),
+            "re-approved".to_string(),
+            Utc::now(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 254);
+        assert!(error.message().contains("changed while"));
+        assert_eq!(fs::read(&path).unwrap(), tampered_bytes);
     }
 
     fn error_message<T>(result: Result<T>) -> String {

@@ -1,7 +1,10 @@
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions, Permissions},
     io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::Path,
 };
 
@@ -14,9 +17,16 @@ fn too_large(limit: u64) -> io::Error {
     io::Error::other(format!("file exceeds the {limit}-byte limit"))
 }
 
-pub fn read_bounded(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+pub fn read_bounded(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    match limit.checked_add(1) {
+        Some(cap) => {
+            reader.take(cap).read_to_end(&mut bytes)?;
+        }
+        None => {
+            reader.read_to_end(&mut bytes)?;
+        }
+    }
     if bytes.len() as u64 > limit {
         return Err(too_large(limit));
     }
@@ -25,6 +35,54 @@ pub fn read_bounded(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
 
 pub fn utf8(bytes: Vec<u8>) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[derive(Clone, Debug)]
+pub struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    permissions: Permissions,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            permissions: metadata.permissions(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn identity(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    pub fn permissions(&self) -> &Permissions {
+        &self.permissions
+    }
+
+    pub fn matches_metadata(&self, metadata: &Metadata) -> bool {
+        metadata.is_file()
+            && self.dev == metadata.dev()
+            && self.ino == metadata.ino()
+            && self.len == metadata.len()
+            && self.mtime == metadata.mtime()
+            && self.mtime_nsec == metadata.mtime_nsec()
+            && self.ctime == metadata.ctime()
+            && self.ctime_nsec == metadata.ctime_nsec()
+            && self.permissions == metadata.permissions()
+    }
 }
 
 pub struct RegularFile {
@@ -49,6 +107,14 @@ impl RegularFile {
         if !before.is_file() {
             return Err(io::Error::other("expected a regular file"));
         }
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         if before.len() > limit {
             return Err(too_large(limit));
         }
@@ -57,6 +123,10 @@ impl RegularFile {
 
     pub fn identity(&self) -> (u64, u64) {
         (self.before.dev(), self.before.ino())
+    }
+
+    pub fn stamp(&self) -> FileStamp {
+        FileStamp::from_metadata(&self.before)
     }
 
     fn check_after(&self, bytes: u64) -> io::Result<()> {
@@ -76,8 +146,8 @@ impl RegularFile {
     pub fn digest(mut self, limit: u64) -> io::Result<(u64, String)> {
         let mut hash = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
-        let mut bytes = 0;
-        let mut reader = (&mut self.file).take(limit + 1);
+        let mut bytes: u64 = 0;
+        let mut reader = (&mut self.file).take(limit.saturating_add(1));
         loop {
             let size = match reader.read(&mut buffer) {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -86,10 +156,10 @@ impl RegularFile {
             if size == 0 {
                 break;
             }
-            bytes += size as u64;
-            if bytes > limit {
-                return Err(too_large(limit));
-            }
+            bytes = bytes
+                .checked_add(size as u64)
+                .filter(|&total| total <= limit)
+                .ok_or_else(|| too_large(limit))?;
             hash.update(&buffer[..size]);
         }
         self.check_after(bytes)?;
@@ -97,11 +167,16 @@ impl RegularFile {
     }
 }
 
-pub fn read_path(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read_path_with_meta(path: &Path) -> io::Result<(Vec<u8>, FileStamp)> {
     let mut input = RegularFile::open(path, MAX_INPUT_BYTES)?;
     let bytes = read_bounded(&mut input.file, MAX_INPUT_BYTES)?;
     input.check_after(bytes.len() as u64)?;
-    Ok(bytes)
+    let stamp = input.stamp();
+    Ok((bytes, stamp))
+}
+
+pub fn read_path(path: &Path) -> io::Result<Vec<u8>> {
+    read_path_with_meta(path).map(|(bytes, _)| bytes)
 }
 
 #[cfg(test)]
@@ -111,10 +186,24 @@ mod tests {
     #[test]
     fn bounded_reads_allow_the_limit_and_reject_extra_bytes() {
         assert_eq!(read_bounded(b"abc".as_slice(), 3).unwrap(), b"abc");
+        assert_eq!(read_bounded(b"abc".as_slice(), u64::MAX).unwrap(), b"abc");
         assert!(read_bounded(b"abcd".as_slice(), 3)
             .unwrap_err()
             .to_string()
             .contains("3-byte limit"));
+    }
+
+    #[test]
+    fn regular_file_open_clears_nonblock_and_digest_handles_max_limit() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        use std::io::Write;
+        file.write_all(b"abc").unwrap();
+        let opened = RegularFile::open(file.path(), u64::MAX).unwrap();
+        let flags = unsafe { libc::fcntl(opened.file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        let (bytes, _) = opened.digest(u64::MAX).unwrap();
+        assert_eq!(bytes, 3);
     }
 
     #[test]
