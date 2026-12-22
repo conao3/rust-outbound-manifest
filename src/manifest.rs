@@ -327,13 +327,30 @@ pub fn parse_expected_digest(digest: &str) -> std::result::Result<String, String
 
 fn check_expected_digest(expected: Option<&str>, actual: &str) -> Result<()> {
     if let Some(expected) = expected {
-        if expected != actual {
+        if !expected.eq_ignore_ascii_case(actual) {
             return Err(target(format!(
                 "content sha256 does not match the expected digest: expected {expected}, current {actual}"
             )));
         }
     }
     Ok(())
+}
+
+fn validate_approval(approval: &Approval) -> Result<()> {
+    if approval.by.trim().is_empty() || approval.note.trim().is_empty() {
+        return Err(target("approval approver and note must be non-empty"));
+    }
+    if !is_sha256(&approval.content_sha256) {
+        return Err(target(
+            "approval content sha256 must be a 64-digit hexadecimal digest",
+        ));
+    }
+    Ok(())
+}
+
+struct LoadedBody {
+    text: String,
+    identity: (u64, u64),
 }
 
 fn split_body(raw: &str) -> BodyDocument<'_> {
@@ -356,11 +373,11 @@ fn split_body(raw: &str) -> BodyDocument<'_> {
     }
 }
 
-fn read_body(loaded: &LoadedManifest) -> Result<String> {
+fn read_body(loaded: &LoadedManifest) -> Result<LoadedBody> {
     let body_path = resolve(&loaded.base, &loaded.manifest.body_file);
-    let raw = files::read_path(&body_path)
-        .and_then(files::utf8)
-        .map_err(|error| path_error(&body_path, error))?;
+    let (raw_bytes, stamp) =
+        files::read_path_with_meta(&body_path).map_err(|error| path_error(&body_path, error))?;
+    let raw = files::utf8(raw_bytes).map_err(|error| path_error(&body_path, error))?;
     let document = split_body(&raw);
     if document.body.trim().is_empty() {
         return Err(target(match document.preamble {
@@ -368,7 +385,10 @@ fn read_body(loaded: &LoadedManifest) -> Result<String> {
             None => "body file is empty",
         }));
     }
-    Ok(document.body.to_string())
+    Ok(LoadedBody {
+        text: document.body.to_string(),
+        identity: stamp.identity(),
+    })
 }
 
 fn basic_email_valid(address: &str) -> bool {
@@ -432,7 +452,20 @@ fn evaluate<'a>(
             }
         }
     }
-    let body = read_body(loaded)?;
+    if let Some(approval) = &manifest.approval {
+        validate_approval(approval)?;
+    }
+    let manifest_identity = loaded.stamp.as_ref().map(files::FileStamp::identity);
+    let LoadedBody {
+        text: body,
+        identity: body_identity,
+    } = read_body(loaded)?;
+    if Some(body_identity) == manifest_identity {
+        return Err(target(format!(
+            "body file cannot be the manifest file: {}",
+            manifest.body_file.display()
+        )));
+    }
     let mut hits = placeholder_hits(&body, &manifest.allow_placeholders);
     if let Some(subject) = &manifest.subject {
         hits.extend(placeholder_hits(subject, &manifest.allow_placeholders));
@@ -454,7 +487,20 @@ fn evaluate<'a>(
         let path = resolve(&loaded.base, attachment);
         let file = RegularFile::open(&path, MAX_ATTACHMENT_BYTES)
             .map_err(|error| path_error(&path, error))?;
-        if !seen.insert(file.identity()) {
+        let identity = file.identity();
+        if Some(identity) == manifest_identity {
+            return Err(target(format!(
+                "attachment cannot be the manifest file: {}",
+                attachment.display()
+            )));
+        }
+        if identity == body_identity {
+            return Err(target(format!(
+                "attachment cannot be the body file: {}",
+                attachment.display()
+            )));
+        }
+        if !seen.insert(identity) {
             return Err(target(format!(
                 "duplicate attachment: {}",
                 attachment.display()
@@ -470,7 +516,13 @@ fn evaluate<'a>(
             )));
         }
         if let Some(expected) = expected {
-            if expected != sha256 {
+            if !is_sha256(expected) {
+                return Err(target(format!(
+                    "invalid attachment sha256 for {}: expected a 64-digit hexadecimal digest",
+                    attachment.display(),
+                )));
+            }
+            if !expected.eq_ignore_ascii_case(&sha256) {
                 return Err(target(format!(
                     "attachment sha256 mismatch for {}: manifest {expected}, actual {sha256}",
                     attachment.display(),
@@ -504,6 +556,11 @@ fn evaluate<'a>(
     };
     let encoded = serde_json::to_vec(&canonical).map_err(|error| other(error.to_string()))?;
     let content_sha256 = sha256(&encoded);
+    let sealed = manifest.approval.as_ref().is_some_and(|approval| {
+        approval
+            .content_sha256
+            .eq_ignore_ascii_case(&content_sha256)
+    });
     let report = CheckReport {
         manifest_file: loaded.path.clone(),
         channel: manifest.channel.as_str().to_string(),
@@ -513,7 +570,7 @@ fn evaluate<'a>(
         body_sha256,
         attachments: attachment_reports,
         content_sha256,
-        sealed: manifest.approval.is_some(),
+        sealed,
     };
     Ok(Snapshot { report, body })
 }
@@ -626,15 +683,11 @@ pub fn verify(loaded: &LoadedManifest, options: VerifyOptions<'_>) -> Result<Ver
         .approval
         .as_ref()
         .ok_or_else(|| target("manifest is not sealed by an explicit user approval"))?;
-    if approval.by.trim().is_empty() || approval.note.trim().is_empty() {
-        return Err(target("approval approver and note must be non-empty"));
-    }
-    if !is_sha256(&approval.content_sha256) {
-        return Err(target(
-            "approval content sha256 must be a 64-digit hexadecimal digest",
-        ));
-    }
-    if approval.content_sha256 != report.content_sha256 {
+    validate_approval(approval)?;
+    if !approval
+        .content_sha256
+        .eq_ignore_ascii_case(&report.content_sha256)
+    {
         return Err(target(format!(
             "approved content changed: sealed {}, current {}",
             approval.content_sha256, report.content_sha256
@@ -960,5 +1013,82 @@ mod tests {
         fs::write(directory.path().join("body.md"), "Hello TODO\n").unwrap();
         let error = check(&load(&path).unwrap()).unwrap_err();
         assert_eq!(error.exit_code(), 254);
+    }
+
+    #[test]
+    fn check_and_review_reflect_current_seal_validity_and_reject_malformed_approval() {
+        let (directory, path) = fixture();
+        let initial = check(&load(&path).unwrap()).unwrap();
+        assert!(!initial.sealed);
+        approve(&path, initial.content_sha256.to_ascii_uppercase());
+
+        // Uppercase SHA-256 in approval and attachments is accepted as valid and sealed.
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let upper_attach = raw["attachments"][0]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_ascii_uppercase();
+        raw["attachments"][0]["sha256"] = serde_json::Value::String(upper_attach);
+        fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        assert!(check(&load(&path).unwrap()).unwrap().sealed);
+        assert!(review(&load(&path).unwrap()).unwrap().sealed);
+        assert!(
+            verify(&load(&path).unwrap(), VerifyOptions::default())
+                .unwrap()
+                .sealed
+        );
+
+        // Modifying body after seal makes check/review report Sealed: false while verify fails 254.
+        fs::write(directory.path().join("body.md"), "Modified body\n").unwrap();
+        assert!(!check(&load(&path).unwrap()).unwrap().sealed);
+        assert!(!review(&load(&path).unwrap()).unwrap().sealed);
+        assert_eq!(
+            verify(&load(&path).unwrap(), VerifyOptions::default())
+                .unwrap_err()
+                .exit_code(),
+            254
+        );
+
+        // Malformed approval is rejected even by check-manifest.
+        raw["approval"]["content_sha256"] = serde_json::Value::String("not-hex".into());
+        fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let err = check(&load(&path).unwrap()).unwrap_err();
+        assert_eq!(err.exit_code(), 254);
+        assert!(err.message().contains("64-digit hexadecimal"));
+    }
+
+    #[test]
+    fn attachments_reject_body_file_and_manifest_file() {
+        let (directory, path) = fixture();
+        let dir = directory.path();
+        fs::hard_link(dir.join("body.md"), dir.join("body-link.md")).unwrap();
+
+        let err_body = create(
+            &dir.join("m2.json"),
+            NewManifest {
+                channel: Channel::Slack,
+                context: "Slack #ops".into(),
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                subject: None,
+                body_file: PathBuf::from("body.md"),
+                attachments: vec![PathBuf::from("body-link.md")],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_body.exit_code(), 254);
+        assert!(err_body.message().contains("cannot be the body file"));
+
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        raw["attachments"] = serde_json::json!([
+            {"path": "outbound.json", "sha256": "0".repeat(64)}
+        ]);
+        fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let err_manifest = check(&load(&path).unwrap()).unwrap_err();
+        assert_eq!(err_manifest.exit_code(), 254);
+        assert!(err_manifest
+            .message()
+            .contains("cannot be the manifest file"));
     }
 }

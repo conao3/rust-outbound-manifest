@@ -63,7 +63,6 @@ impl FileStamp {
         }
     }
 
-    #[allow(dead_code)]
     pub fn identity(&self) -> (u64, u64) {
         (self.dev, self.ino)
     }
