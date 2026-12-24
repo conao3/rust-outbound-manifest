@@ -52,10 +52,27 @@ const CREATE: &[&str] = &[
     "doc.pdf",
 ];
 
+const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
 const MANIFEST: &[&str] = &["--manifest-file", "task/outbound.json"];
 
 fn with(prefix: &[&'static str], rest: &[&'static str]) -> Vec<&'static str> {
     prefix.iter().chain(rest).copied().collect()
+}
+
+/// Seals the current content the way an approver does: review it, then pin its digest.
+fn seal(directory: &Path, manifest: &str, options: &[&str]) -> Output {
+    let target = ["--manifest-file", manifest];
+    let review = [&["manifest", "review-manifest"][..], &target].concat();
+    let reviewed = json(&run(directory, &review));
+    let digest = reviewed["ContentSha256"].as_str().unwrap();
+    let command = [
+        "manifest",
+        "seal-manifest",
+        "--expected-content-sha256",
+        digest,
+    ];
+    run(directory, &[&command[..], &target, options].concat())
 }
 
 #[test]
@@ -82,23 +99,18 @@ fn create_check_review_seal_and_verify() {
     assert!(review.contains("- To: a@example.com, b@example.com\n"));
     assert!(review.contains("\nHello,\n"));
     assert!(review.contains("- doc.pdf (16 bytes, sha256:"));
+    assert!(review.contains("- Excluded from the body file: 27 bytes\n"));
+    assert!(review.contains("- Seal: not sealed\n"));
     assert!(!review.contains('\u{2014}'));
     assert!(!review.contains("Review notes"));
 
     let unsealed = run(dir, &with(&["manifest", "verify-manifest"], MANIFEST));
     assert_eq!(unsealed.status.code(), Some(254));
 
-    let sealed = json(&run(
+    let sealed = json(&seal(
         dir,
-        &with(
-            &[
-                "manifest",
-                "seal-manifest",
-                "--approval-note",
-                "chat: send it",
-            ],
-            MANIFEST,
-        ),
+        "task/outbound.json",
+        &["--approval-note", "chat: send it"],
     ));
     assert_eq!(sealed["ContentSha256"], content);
     assert_eq!(sealed["ApprovedBy"], "user");
@@ -205,11 +217,65 @@ fn syntax_errors_exit_252() {
         (
             &[
                 "manifest",
-                "check-manifest",
+                "create-manifest",
                 "--manifest-file",
+                "m.json",
+                "--context",
                 "file://missing",
             ],
             "Unable to load paramfile file://missing",
+        ),
+        (
+            &[
+                "manifest",
+                "seal-manifest",
+                "--manifest-file",
+                "m.json",
+                "--approval-note",
+                "approved",
+            ],
+            "--expected-content-sha256",
+        ),
+        (
+            &[
+                "manifest",
+                "seal-manifest",
+                "--manifest-file",
+                "m.json",
+                "--approval-note",
+                "--reseal",
+            ],
+            "a value is required for '--approval-note",
+        ),
+        (
+            &[
+                "manifest",
+                "verify-manifest",
+                "--manifest-file",
+                "m.json",
+                "--ignore-trailing-newlines",
+            ],
+            "required arguments were not provided",
+        ),
+        (
+            &[
+                "manifest",
+                "verify-manifest",
+                "--manifest-file",
+                "m.json",
+                "--signature-file",
+                "approval.sig",
+            ],
+            "--trusted-keys-file",
+        ),
+        (
+            &[
+                "manifest",
+                "create-manifest",
+                "--allow-placeholders",
+                "TODOO",
+            ],
+            "expected one of TODO",
         ),
         (
             &[
@@ -242,6 +308,8 @@ fn syntax_errors_exit_252() {
                 "seal-manifest",
                 "--manifest-file",
                 "m.json",
+                "--expected-content-sha256",
+                DIGEST,
                 "--approval-note",
                 "",
             ],
@@ -259,6 +327,21 @@ fn syntax_errors_exit_252() {
                 "not-rfc3339",
             ],
             "--approved-at must be RFC 3339",
+        ),
+        (
+            &[
+                "manifest",
+                "seal-manifest",
+                "--manifest-file",
+                "m.json",
+                "--expected-content-sha256",
+                DIGEST,
+                "--approval-note",
+                "approved",
+                "--approved-at",
+                "2999-01-01T00:00:00Z",
+            ],
+            "--approved-at must not be in the future",
         ),
     ];
     for (args, expected_stderr) in cases {
@@ -337,21 +420,64 @@ fn run_with_socket_stdin(
 #[test]
 fn file_dev_stdin_reads_a_socket_stdin() {
     let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("body.md"), "Hello,\n").unwrap();
     let output = run_with_socket_stdin(
         directory.path(),
         &[
             "manifest",
-            "check-manifest",
+            "create-manifest",
             "--manifest-file",
+            "m.json",
+            "--channel",
+            "slack",
+            "--context",
             "file:///dev/stdin",
+            "--body-file",
+            "body.md",
         ],
-        "missing-from-stdin.json",
+        "Slack #ops",
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("Unable to load paramfile"), "{stderr}");
-    assert!(
-        stderr.contains("missing-from-stdin.json: No such file"),
-        "{stderr}"
+    assert_eq!(json(&output)["Context"], "Slack #ops");
+}
+
+#[test]
+fn file_urls_are_literal_outside_free_text_options() {
+    let directory = fixture();
+    let dir = directory.path();
+    fs::write(dir.join("secret.txt"), "b@example.com").unwrap();
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "create-manifest",
+                "--manifest-file",
+                "task/outbound.json",
+                "--channel",
+                "email",
+                "--context",
+                "Gmail thread",
+                "--to",
+                "file://secret.txt",
+                "--subject",
+                "Documents",
+                "--body-file",
+                "body.md",
+            ],
+        ),
+        "invalid email address: file://secret.txt",
+    );
+    assert_target_error(
+        run(
+            dir,
+            &[
+                "manifest",
+                "check-manifest",
+                "--manifest-file",
+                "file://secret.txt",
+            ],
+        ),
+        "file://secret.txt: No such file",
     );
 }
 
@@ -360,17 +486,10 @@ fn verify_manifest_outputs_body_and_checks_actual_body() {
     let directory = fixture();
     let dir = directory.path();
     json(&run(dir, CREATE));
-    json(&run(
+    json(&seal(
         dir,
-        &with(
-            &[
-                "manifest",
-                "seal-manifest",
-                "--approval-note",
-                "chat: send it",
-            ],
-            MANIFEST,
-        ),
+        "task/outbound.json",
+        &["--approval-note", "chat: send it"],
     ));
 
     let verified = json(&run(dir, &with(&["manifest", "verify-manifest"], MANIFEST)));
@@ -472,17 +591,7 @@ fn verify_manifest_actual_body_allows_leading_hyphen() {
             "body.md",
         ],
     ));
-    json(&run(
-        dir,
-        &[
-            "manifest",
-            "seal-manifest",
-            "--manifest-file",
-            "m.json",
-            "--approval-note",
-            "approved",
-        ],
-    ));
+    json(&seal(dir, "m.json", &["--approval-note", "approved"]));
     let stdin_ok = run_with_socket_stdin(
         dir,
         &[
@@ -609,30 +718,37 @@ fn approval_freshness_is_opt_in_and_metadata_is_validated() {
     let directory = fixture();
     let dir = directory.path();
     json(&run(dir, CREATE));
-    let seal = with(
-        &["manifest", "seal-manifest", "--approval-note", "approved"],
-        MANIFEST,
-    );
     let verify = with(&["manifest", "verify-manifest"], MANIFEST);
     let fresh = [verify.clone(), vec!["--max-approval-age-seconds", "3600"]].concat();
-    for (timestamp, reason) in [
-        ("2000-01-01T00:00:00Z", "approval expired"),
-        (
-            "2999-01-01T00:00:00Z",
-            "approval timestamp is in the future",
-        ),
-    ] {
-        json(&run(
-            dir,
-            &[seal.clone(), vec!["--approved-at", timestamp]].concat(),
-        ));
-        json(&run(dir, &verify));
-        assert_target_error(run(dir, &fresh), reason);
-    }
-    json(&run(dir, &seal));
-    json(&run(dir, &fresh));
+    let note = ["--approval-note", "approved"];
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &[&note[..], &["--approved-at", "2000-01-01T00:00:00Z"]].concat(),
+    ));
+    json(&run(dir, &verify));
+    assert_target_error(run(dir, &fresh), "approval expired");
 
     let path = dir.join("task/outbound.json");
+    let sealed = fs::read(&path).unwrap();
+    assert_target_error(seal(dir, "task/outbound.json", &note), "pass --reseal");
+    assert_eq!(fs::read(&path).unwrap(), sealed);
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &[&note[..], &["--reseal"]].concat(),
+    ));
+    let verified = json(&run(dir, &fresh));
+    assert_eq!(verified["ApprovedBy"], "user");
+    assert_eq!(verified["ApprovalNote"], "approved");
+    assert!(verified["ApprovedAt"].is_string());
+    assert!((0..60).contains(&verified["ApprovalAgeSeconds"].as_i64().unwrap()));
+
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["approval"]["approved_at"] = Value::String("2999-01-01T00:00:00Z".into());
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_target_error(run(dir, &fresh), "approval timestamp is in the future");
+
     let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     manifest["approval"]["note"] = Value::String(String::new());
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -644,18 +760,10 @@ fn debug_logs_do_not_include_the_payload_or_approval_note() {
     let directory = fixture();
     let dir = directory.path();
     json(&run(dir, CREATE));
-    let output = run(
+    let output = seal(
         dir,
-        &with(
-            &[
-                "manifest",
-                "seal-manifest",
-                "--debug",
-                "--approval-note",
-                "synthetic private note",
-            ],
-            MANIFEST,
-        ),
+        "task/outbound.json",
+        &["--debug", "--approval-note", "synthetic private note"],
     );
     let sealed = json(&output);
     let digest = sealed["ContentSha256"].as_str().unwrap();
@@ -675,12 +783,10 @@ fn canonical_digest_ignores_json_key_order_but_keeps_recipient_order() {
     let directory = fixture();
     let dir = directory.path();
     let created = json(&run(dir, CREATE));
-    json(&run(
+    json(&seal(
         dir,
-        &with(
-            &["manifest", "seal-manifest", "--approval-note", "approved"],
-            MANIFEST,
-        ),
+        "task/outbound.json",
+        &["--approval-note", "approved"],
     ));
 
     let path = dir.join("task/outbound.json");
@@ -708,11 +814,10 @@ fn canonical_digest_ignores_json_key_order_but_keeps_recipient_order() {
 }
 
 #[test]
-fn a_parameter_file_is_used_as_literal_data_and_lists_accept_file_values() {
+fn a_parameter_file_is_used_as_literal_data() {
     let directory = fixture();
     let dir = directory.path();
     fs::write(dir.join("context.txt"), "--help").unwrap();
-    fs::write(dir.join("recipient.txt"), "b@example.com").unwrap();
     let created = json(&run(
         dir,
         &[
@@ -726,7 +831,7 @@ fn a_parameter_file_is_used_as_literal_data_and_lists_accept_file_values() {
             "file://context.txt",
             "--to",
             "a@example.com",
-            "file://recipient.txt",
+            "b@example.com",
             "c@example.com",
             "--subject",
             "Documents",
@@ -742,35 +847,6 @@ fn a_parameter_file_is_used_as_literal_data_and_lists_accept_file_values() {
 fn double_stdin_consumption_exits_252() {
     let directory = fixture();
     let dir = directory.path();
-    let created = json(&run(dir, CREATE));
-    let digest = created["ContentSha256"].as_str().unwrap();
-    json(&run(
-        dir,
-        &with(
-            &["manifest", "seal-manifest", "--approval-note", "approved"],
-            MANIFEST,
-        ),
-    ));
-
-    let both_param_and_dash = run_with_socket_stdin(
-        dir,
-        &[
-            "manifest",
-            "verify-manifest",
-            "--manifest-file",
-            "task/outbound.json",
-            "--expected-content-sha256",
-            "file:///dev/stdin",
-            "--actual-body-file",
-            "-",
-        ],
-        digest,
-    );
-    assert_parameter_error(
-        both_param_and_dash,
-        "standard input cannot be read more than once",
-    );
-
     let two_paramfiles = run_with_socket_stdin(
         dir,
         &[
@@ -1057,12 +1133,10 @@ fn seal_validity_attachment_boundaries_symlink_manifest_and_input_limit() {
     );
     fs::write(dir.join("task/outbound.json"), &saved_manifest).unwrap();
 
-    json(&run(
+    json(&seal(
         dir,
-        &with(
-            &["manifest", "seal-manifest", "--approval-note", "approved"],
-            MANIFEST,
-        ),
+        "task/outbound.json",
+        &["--approval-note", "approved"],
     ));
     assert_eq!(
         json(&run(dir, &with(&["manifest", "check-manifest"], MANIFEST)))["Sealed"],
@@ -1073,10 +1147,9 @@ fn seal_validity_attachment_boundaries_symlink_manifest_and_input_limit() {
         json(&run(dir, &with(&["manifest", "check-manifest"], MANIFEST)))["Sealed"],
         false
     );
-    assert_eq!(
-        json(&run(dir, &with(&["manifest", "review-manifest"], MANIFEST)))["Sealed"],
-        false
-    );
+    let stale = json(&run(dir, &with(&["manifest", "review-manifest"], MANIFEST)));
+    assert_eq!(stale["Sealed"], false);
+    assert_eq!(stale["SealMatchesContent"], false);
     assert_target_error(
         run(dir, &with(&["manifest", "verify-manifest"], MANIFEST)),
         "re-run review-manifest and seal-manifest",
@@ -1140,4 +1213,408 @@ fn broken_pipe_on_stdout_exits_zero_silently() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn create_form(dir: &Path, options: &[&str]) -> Output {
+    let command = [
+        "manifest",
+        "create-manifest",
+        "--manifest-file",
+        "task/form.json",
+        "--channel",
+        "form",
+        "--body-file",
+        "body.md",
+    ];
+    run(dir, &[&command[..], options].concat())
+}
+
+#[test]
+fn front_matter_is_rejected_and_excluded_bytes_are_reported() {
+    let directory = fixture();
+    let dir = directory.path();
+    fs::write(
+        dir.join("task/body.md"),
+        "---\ninternal: secret\n---\nHello,\n",
+    )
+    .unwrap();
+    assert_target_error(run(dir, CREATE), "body file starts with a `---` line");
+
+    fs::write(dir.join("task/body.md"), "Hello,\n\n---\nSignature\n").unwrap();
+    let created = json(&run(dir, CREATE));
+    assert_eq!(created["ExcludedBytes"], "Hello,\n\n---\n".len());
+    assert_eq!(created["SealMatchesContent"], Value::Null);
+}
+
+#[test]
+fn intended_placeholders_are_declared_and_reviewed_and_unknown_fields_fail() {
+    let directory = fixture();
+    let dir = directory.path();
+    fs::write(dir.join("task/body.md"), "Use ${{ github.ref }}\n").unwrap();
+    let context = ["--context", "Web form"];
+    assert_target_error(create_form(dir, &context), "--allow-placeholders");
+    json(&create_form(
+        dir,
+        &[&context[..], &["--allow-placeholders", "{{", "}}"]].concat(),
+    ));
+    let review = [
+        "manifest",
+        "review-manifest",
+        "--manifest-file",
+        "task/form.json",
+    ];
+    let reviewed = json(&run(dir, &review));
+    assert_eq!(
+        reviewed["AllowPlaceholders"],
+        serde_json::json!(["{{", "}}"])
+    );
+    let text = run(dir, &[&review[..], &["--output", "text"]].concat());
+    assert!(String::from_utf8_lossy(&text.stdout).contains("- Allowed placeholders: {{, }}\n"));
+
+    let path = dir.join("task/form.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut root = manifest.clone();
+    root["allow_placeholder"] = serde_json::json!([]);
+    let mut attachment = manifest.clone();
+    attachment["attachments"] = serde_json::json!([{"path": "a", "sha256": DIGEST, "size": 1}]);
+    let mut approval = manifest;
+    approval["approval"] = serde_json::json!({
+        "by": "user",
+        "approved_at": "2026-01-01T00:00:00Z",
+        "note": "approved",
+        "content_sha256": DIGEST,
+        "signature": "",
+    });
+    for value in [root, attachment, approval] {
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_target_error(run(dir, &review), "unknown field");
+    }
+}
+
+#[test]
+fn free_text_accepts_separate_values_that_start_with_a_hyphen() {
+    let directory = fixture();
+    let dir = directory.path();
+    let created = json(&create_form(
+        dir,
+        &["--context", "-10% form", "--subject", "- item"],
+    ));
+    assert_eq!(created["Context"], "-10% form");
+    let sealed = json(&seal(
+        dir,
+        "task/form.json",
+        &["--approval-note", "--> send it"],
+    ));
+    assert_eq!(sealed["ApprovalNote"], "--> send it");
+}
+
+#[test]
+fn paths_outside_the_manifest_directory_need_an_explicit_option() {
+    use std::os::unix::fs::symlink;
+    let directory = fixture();
+    let dir = directory.path();
+    fs::write(dir.join("outside.pdf"), "outside").unwrap();
+    fs::create_dir(dir.join("shared")).unwrap();
+    fs::write(dir.join("shared/linked.pdf"), "linked").unwrap();
+    symlink("../shared", dir.join("task/shared")).unwrap();
+    let absolute = dir.join("outside.pdf");
+    let context = ["--context", "Web form", "--attachments"];
+    for (path, reason) in [
+        ("../outside.pdf", "must stay inside the manifest directory"),
+        (
+            absolute.to_str().unwrap(),
+            "must stay inside the manifest directory",
+        ),
+        ("shared/linked.pdf", "symlink or not a directory"),
+    ] {
+        assert_target_error(create_form(dir, &[&context[..], &[path]].concat()), reason);
+        json(&create_form(
+            dir,
+            &[&context[..], &[path, "--allow-outside-paths"]].concat(),
+        ));
+        let check = [
+            "manifest",
+            "check-manifest",
+            "--manifest-file",
+            "task/form.json",
+        ];
+        assert_target_error(run(dir, &check), reason);
+        json(&run(
+            dir,
+            &[&check[..], &["--allow-outside-paths"]].concat(),
+        ));
+        fs::remove_file(dir.join("task/form.json")).unwrap();
+    }
+}
+
+#[test]
+fn the_review_body_cannot_imitate_another_section() {
+    let directory = fixture();
+    let dir = directory.path();
+    let body = "Hello,\n```\n\n## Attachments\n\n- (none)\n````\n";
+    fs::write(dir.join("task/body.md"), body).unwrap();
+    json(&run(dir, CREATE));
+    let review = run(
+        dir,
+        &with(
+            &["manifest", "review-manifest", "--output", "text"],
+            MANIFEST,
+        ),
+    );
+    let review = String::from_utf8(review.stdout).unwrap();
+    let attachments = review.find("## Attachments").unwrap();
+    assert!(attachments < review.find("## Body").unwrap());
+    assert!(
+        review.ends_with(&format!("\n`````text\n{body}`````\n")),
+        "{review}"
+    );
+}
+
+#[test]
+fn trailing_line_breaks_get_a_hint_and_an_opt_in_comparison() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &["--approval-note", "approved"],
+    ));
+    let verify = |options: &[&'static str]| {
+        run(
+            dir,
+            &[&["manifest", "verify-manifest"], MANIFEST, options].concat(),
+        )
+    };
+    assert_target_error(
+        verify(&["--actual-body", "Hello,"]),
+        "differ only in trailing line breaks",
+    );
+    let relaxed = json(&verify(&[
+        "--actual-body",
+        "Hello,",
+        "--ignore-trailing-newlines",
+    ]));
+    assert_eq!(relaxed["ActualBodyVerified"], true);
+    assert_eq!(relaxed["ActualBodyExact"], false);
+    let changed = verify(&["--actual-body", "Hello", "--ignore-trailing-newlines"]);
+    assert!(!String::from_utf8_lossy(&changed.stderr).contains("trailing"));
+    assert_target_error(changed, "actual body does not match approved body");
+}
+
+#[test]
+fn display_names_and_channel_recipient_formats() {
+    let directory = fixture();
+    let dir = directory.path();
+    let create = |channel: &str, recipients: &[&str]| {
+        let command = [
+            "manifest",
+            "create-manifest",
+            "--manifest-file",
+            "task/recipient.json",
+            "--context",
+            "Thread",
+            "--subject",
+            "Documents",
+            "--body-file",
+            "body.md",
+            "--channel",
+            channel,
+            "--to",
+        ];
+        run(dir, &[&command[..], recipients].concat())
+    };
+    assert_target_error(
+        create("email", &["Alice <a@example.com>", "A@example.com"]),
+        "duplicate recipient",
+    );
+    assert_target_error(
+        create("email", &["ceo@example.com <a@example.com>"]),
+        "invalid email address",
+    );
+    assert_target_error(create("slack", &["ops"]), "expected #channel, @user");
+    assert_target_error(create("form", &["contact"]), "expected an http(s) URL");
+    json(&create("email", &["Alice <a@example.com>"]));
+}
+
+#[test]
+fn refresh_records_changed_attachments_only_without_an_approval() {
+    let directory = fixture();
+    let dir = directory.path();
+    let created = json(&run(dir, CREATE));
+    fs::write(dir.join("task/doc.pdf"), "replacement").unwrap();
+    let refresh = with(&["manifest", "refresh-manifest"], MANIFEST);
+    let refreshed = json(&run(dir, &refresh));
+    assert_ne!(refreshed["ContentSha256"], created["ContentSha256"]);
+    let checked = json(&run(dir, &with(&["manifest", "check-manifest"], MANIFEST)));
+    assert_eq!(checked["ContentSha256"], refreshed["ContentSha256"]);
+
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &["--approval-note", "approved"],
+    ));
+    let sealed = fs::read(dir.join("task/outbound.json")).unwrap();
+    assert_target_error(run(dir, &refresh), "manifest has an approval");
+    assert_eq!(fs::read(dir.join("task/outbound.json")).unwrap(), sealed);
+}
+
+#[test]
+fn a_ledger_accepts_a_recorded_approval_once() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    let verify = [
+        &["manifest", "verify-manifest"],
+        MANIFEST,
+        &["--ledger-file", "ledger.jsonl"],
+    ]
+    .concat();
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &["--approval-note", "approved"],
+    ));
+    assert_target_error(run(dir, &verify), "ledger.jsonl: No such file");
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &[
+            "--approval-note",
+            "approved",
+            "--reseal",
+            "--ledger-file",
+            "ledger.jsonl",
+        ],
+    ));
+
+    // An edited approval time identifies another approval, which the ledger does not have.
+    let path = dir.join("task/outbound.json");
+    let sealed = fs::read(&path).unwrap();
+    let mut edited: Value = serde_json::from_slice(&sealed).unwrap();
+    edited["approval"]["approved_at"] = Value::String("2026-01-01T00:00:00Z".into());
+    fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+    assert_target_error(run(dir, &verify), "not recorded in the ledger");
+    fs::write(&path, sealed).unwrap();
+
+    // A failed check does not use the approval up.
+    let wrong = [&verify[..], &["--actual-body", "wrong"]].concat();
+    assert_target_error(run(dir, &wrong), "actual body does not match");
+    assert_eq!(json(&run(dir, &verify))["LedgerRecorded"], true);
+    let replay = [&verify[..], &["--export-dir", "out"]].concat();
+    assert_target_error(run(dir, &replay), "approval was already used");
+    assert!(!dir.join("out").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("ledger.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn export_writes_the_verified_bytes_to_a_new_directory() {
+    let directory = fixture();
+    let dir = directory.path();
+    fs::create_dir(dir.join("task/sub")).unwrap();
+    fs::write(dir.join("task/sub/doc.pdf"), "second").unwrap();
+    json(&run(dir, &with(CREATE, &["sub/doc.pdf"])));
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &["--approval-note", "approved"],
+    ));
+    let verify = [
+        &["manifest", "verify-manifest"],
+        MANIFEST,
+        &["--export-dir", "out"],
+    ]
+    .concat();
+    let verified = json(&run(dir, &verify));
+    assert_eq!(verified["ExportedBodyFile"], "out/body.txt");
+    assert_eq!(
+        verified["ExportedAttachments"],
+        serde_json::json!(["out/attachments/1/doc.pdf", "out/attachments/2/doc.pdf"])
+    );
+    let read = |path: &str| fs::read_to_string(dir.join(path)).unwrap();
+    assert_eq!(read("out/body.txt"), "Hello,\n");
+    assert_eq!(read("out/attachments/1/doc.pdf"), "%PDF-1.4 fixture");
+    assert_eq!(read("out/attachments/2/doc.pdf"), "second");
+    assert_target_error(run(dir, &verify), "out already exists");
+}
+
+#[test]
+fn a_signature_covers_every_approval_field() {
+    use ssh_key::{private::Ed25519Keypair, HashAlg, LineEnding, PrivateKey};
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    json(&seal(
+        dir,
+        "task/outbound.json",
+        &["--approval-note", "approved"],
+    ));
+    let statement = run(
+        dir,
+        &with(
+            &["manifest", "describe-approval", "--output", "text"],
+            MANIFEST,
+        ),
+    )
+    .stdout;
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let other = PrivateKey::from(Ed25519Keypair::from_seed(&[8; 32]));
+    let sign = |namespace: &str| {
+        key.sign(namespace, HashAlg::Sha512, &statement)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap()
+    };
+    fs::write(dir.join("approval.sig"), sign("outbound-manifest")).unwrap();
+    fs::write(dir.join("file.sig"), sign("file")).unwrap();
+    let public = |key: &PrivateKey| key.public_key().to_openssh().unwrap();
+    fs::write(
+        dir.join("trusted.pub"),
+        format!("# approvers\n{}\n{}\n", public(&other), public(&key)),
+    )
+    .unwrap();
+    fs::write(dir.join("other.pub"), public(&other)).unwrap();
+    let verify = |signature: &'static str, keys: &'static str| {
+        run(
+            dir,
+            &[
+                &["manifest", "verify-manifest"],
+                MANIFEST,
+                &["--signature-file", signature, "--trusted-keys-file", keys],
+            ]
+            .concat(),
+        )
+    };
+    let verified = json(&verify("approval.sig", "trusted.pub"));
+    assert_eq!(verified["SignatureVerified"], true);
+    assert_eq!(
+        verified["SignerFingerprint"],
+        key.fingerprint(HashAlg::Sha256).to_string()
+    );
+    let invalid = "approval signature is not valid";
+    assert_target_error(verify("approval.sig", "other.pub"), invalid);
+    assert_target_error(verify("file.sig", "trusted.pub"), invalid);
+    assert_target_error(
+        verify("trusted.pub", "trusted.pub"),
+        "invalid SSH signature",
+    );
+
+    let path = dir.join("task/outbound.json");
+    let sealed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (field, value) in [
+        ("by", "someone"),
+        ("approved_at", "2026-01-01T00:00:00Z"),
+        ("note", "edited"),
+    ] {
+        let mut edited = sealed.clone();
+        edited["approval"][field] = Value::String(value.into());
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        assert_target_error(verify("approval.sig", "trusted.pub"), invalid);
+    }
 }

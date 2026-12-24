@@ -30,3 +30,5 @@ jobs:
         run: nix develop --command make check
       - name: Build package
         run: nix build --no-link
+      - name: Check Lean proofs
+        run: nix build --no-link .#checks.x86_64-linux.lean

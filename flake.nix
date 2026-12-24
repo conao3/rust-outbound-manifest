@@ -37,6 +37,11 @@
             };
           };
 
+          checks.lean = pkgs.runCommand "outbound-manifest-lean" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+            lean -DwarningAsError=true ${./lean/OutboundManifest.lean}
+            touch $out
+          '';
+
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               cargo

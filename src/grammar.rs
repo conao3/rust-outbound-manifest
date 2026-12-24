@@ -1,11 +1,14 @@
 use std::{ffi::OsString, io, path::Path};
 
 use clap::{builder::ValueRange, Arg, Command};
-
-use crate::{
+use outbound_manifest::{
     error::{parameter, Result},
     files,
 };
+
+/// Options that take free text. Only these expand `file://` values and accept a separate
+/// value that starts with `-`. Paths, recipients, and digests are always literal.
+const FREE_TEXT_OPTIONS: [&str; 4] = ["actual-body", "approval-note", "context", "subject"];
 
 pub fn pascal_case(kebab: &str) -> String {
     kebab
@@ -60,6 +63,23 @@ fn find_long<'a>(command: &'a Command, name: &str) -> Option<&'a Arg> {
         .find(|arg| arg.get_long() == Some(name))
 }
 
+/// Reports whether a token is one of the command's own options, so that a free-text option
+/// with a missing value does not swallow the next option.
+fn is_known_option(command: &Command, token: &str) -> bool {
+    match token.strip_prefix("--") {
+        Some(option) => {
+            let name = option.split_once('=').map_or(option, |(name, _)| name);
+            name.is_empty() || find_long(command, name).is_some()
+        }
+        None => token.strip_prefix('-').is_some_and(|short| {
+            command
+                .get_arguments()
+                .filter_map(Arg::get_short)
+                .any(|name| short.strip_prefix(name) == Some(""))
+        }),
+    }
+}
+
 fn value_range(arg: &Arg) -> ValueRange {
     arg.get_num_args().unwrap_or_else(|| {
         if arg.get_action().takes_values() {
@@ -70,8 +90,8 @@ fn value_range(arg: &Arg) -> ValueRange {
     })
 }
 
-/// Expand file references in recognized option values and report whether stdin was consumed.
-pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<(Vec<String>, bool)> {
+/// Expand file references in free-text option values and attach values that start with `-`.
+pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
     let args = raw
         .into_iter()
         .map(|token| {
@@ -99,40 +119,36 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<(Vec<String>, bool)
             if let Some(arg) = find_long(command, name) {
                 let range = value_range(arg);
                 if range.takes_values() {
-                    let mut taken = 0;
-                    let mut attached = inline.is_some();
-                    let option_index = argv.len();
-                    if let Some(value) = inline {
-                        let value = expand_file_value(value, &mut stdin_consumed)?
-                            .unwrap_or_else(|| value.to_owned());
-                        argv.push(format!("--{name}={value}"));
-                        taken += 1;
-                    } else {
-                        argv.push(token.clone());
-                    }
-                    while taken < range.max_values()
-                        && args.peek().is_some_and(|value| {
-                            value == "-"
-                                || !value.starts_with('-')
-                                || (value != "--" && arg.is_allow_hyphen_values_set())
-                        })
-                    {
-                        let value = args.next().expect("peeked at an argument");
-                        let expanded = expand_file_value(&value, &mut stdin_consumed)?;
-                        if attached || expanded.is_some() {
-                            // Clap finishes an occurrence at an attached value, so
-                            // remaining list values need their own occurrences.
-                            attached = true;
-                            let value = format!("--{name}={}", expanded.unwrap_or(value));
-                            if taken == 0 {
-                                argv[option_index] = value;
-                            } else {
-                                // List options accept one or more values and can repeat.
-                                argv.push(value);
+                    if FREE_TEXT_OPTIONS.contains(&name) {
+                        let value = match inline {
+                            Some(value) => Some(value.to_owned()),
+                            None => args.next_if(|value| !is_known_option(command, value)),
+                        };
+                        argv.push(match value {
+                            Some(value) => {
+                                let value = expand_file_value(&value, &mut stdin_consumed)?
+                                    .unwrap_or(value);
+                                format!("--{name}={value}")
                             }
+                            None => token,
+                        });
+                        continue;
+                    }
+                    let mut taken = usize::from(inline.is_some());
+                    argv.push(token.clone());
+                    while taken < range.max_values() {
+                        let Some(value) =
+                            args.next_if(|value| value == "-" || !value.starts_with('-'))
+                        else {
+                            break;
+                        };
+                        // Clap finishes an occurrence at an attached value, so the
+                        // remaining list values need their own occurrences.
+                        argv.push(if inline.is_some() {
+                            format!("--{name}={value}")
                         } else {
-                            argv.push(value);
-                        }
+                            value
+                        });
                         taken += 1;
                     }
                     continue;
@@ -152,7 +168,7 @@ pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<(Vec<String>, bool)
         }
         argv.push(token);
     }
-    Ok((argv, stdin_consumed))
+    Ok(argv)
 }
 
 #[cfg(test)]
@@ -192,7 +208,7 @@ mod tests {
             ));
         root.build();
         let to_os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
-        let (standalone, _) = prepare(
+        let standalone = prepare(
             &root,
             to_os(&["outbound-manifest", "manifest", "check-manifest", "help"]),
         )
@@ -202,7 +218,7 @@ mod tests {
             vec!["outbound-manifest", "manifest", "check-manifest", "--help"]
         );
 
-        let (trailing, _) = prepare(
+        let trailing = prepare(
             &root,
             to_os(&[
                 "outbound-manifest",
@@ -233,22 +249,19 @@ mod tests {
 
     proptest! {
         #[test]
-        fn prepare_treats_file_values_as_literals_without_flag_injection(
+        fn prepare_expands_only_free_text_without_flag_injection(
             context_val in adversarial_value_strategy(),
-            recipient_val in adversarial_value_strategy(),
+            recipient_val in "[a-zA-Z0-9@#:/.][a-zA-Z0-9._/-]{0,24}",
             inline_eq in any::<bool>(),
         ) {
             let dir = tempfile::tempdir().unwrap();
             let ctx_path = dir.path().join("ctx.txt");
-            let rec_path = dir.path().join("rec.txt");
             std::fs::write(&ctx_path, &context_val).unwrap();
-            std::fs::write(&rec_path, &recipient_val).unwrap();
 
             let mut root = crate::Cli::command();
             root.build();
 
             let ctx_ref = format!("file://{}", ctx_path.display());
-            let rec_ref = format!("file://{}", rec_path.display());
             let mut raw = vec![
                 OsString::from("outbound-manifest"),
                 OsString::from("manifest"),
@@ -267,21 +280,20 @@ mod tests {
             raw.extend([
                 OsString::from("--to"),
                 OsString::from("first"),
-                OsString::from(rec_ref),
+                OsString::from(format!("file://{recipient_val}")),
                 OsString::from("third"),
                 OsString::from("--body-file"),
                 OsString::from("body.md"),
             ]);
 
-            let (argv, stdin_used) = prepare(&root, raw).unwrap();
-            prop_assert!(!stdin_used);
+            let argv = prepare(&root, raw).unwrap();
             let parsed = crate::Cli::try_parse_from(&argv).unwrap();
             let crate::Command::Manifest(crate::ManifestCommand::Create(args)) = parsed.command else {
                 prop_assert!(false, "unexpected command variant");
                 unreachable!();
             };
             prop_assert_eq!(args.context, context_val);
-            prop_assert_eq!(args.to, vec!["first".to_string(), recipient_val, "third".to_string()]);
+            prop_assert_eq!(args.to, vec!["first".to_string(), format!("file://{recipient_val}"), "third".to_string()]);
         }
     }
 }

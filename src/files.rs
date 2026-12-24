@@ -2,19 +2,35 @@
 compile_error!("outbound-manifest requires a Unix target (Linux or macOS)");
 
 use std::{
+    ffi::{CString, OsStr},
     fs::{self, File, Metadata, OpenOptions, Permissions},
-    io::{self, Read},
+    io::{self, Read, Write},
+    mem::MaybeUninit,
     os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
-    path::Path,
+    path::{Component, Path},
 };
 
 use sha2::{Digest, Sha256};
 
+use crate::digest::Sha256Hex;
+
 pub const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
+
+const NOT_REGULAR: &str = "expected a regular file, not a symlink or special file";
+
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
 
 fn too_large(limit: u64) -> io::Error {
     io::Error::other(format!("file exceeds the {limit}-byte limit"))
@@ -53,7 +69,7 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
-    fn from_metadata(metadata: &Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -87,17 +103,94 @@ impl FileStamp {
     }
 }
 
+#[derive(Debug)]
 pub struct RegularFile {
     file: File,
     before: Metadata,
 }
 
+fn open_at(directory: &File, name: &CString, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: the descriptor and the NUL-terminated name are valid for the whole call.
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a new descriptor that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn is_regular_at(directory: &File, name: &CString) -> io::Result<bool> {
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: every pointer is valid, and `stat` is read only after a successful call.
+    let mode = unsafe {
+        if libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        stat.assume_init().st_mode
+    };
+    Ok(mode & libc::S_IFMT == libc::S_IFREG)
+}
+
+/// Splits a path into plain names. Returns `None` when it is absolute, contains `..`, or is empty.
+fn plain_names(path: &Path) -> Option<Vec<&OsStr>> {
+    let names = path
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!names.is_empty()).then_some(names)
+}
+
 impl RegularFile {
+    /// Opens a file at or below `base`. Each component is opened relative to the previous one
+    /// without following symlinks, so a racing replacement cannot lead outside `base`.
+    pub fn open_beneath(base: &Path, path: &Path, limit: u64) -> io::Result<Self> {
+        let names = plain_names(path).ok_or_else(|| {
+            io::Error::other(
+                "path must stay inside the manifest directory; pass --allow-outside-paths to permit it",
+            )
+        })?;
+        let (last, parents) = names.split_last().expect("plain_names is not empty");
+        let c_name = |name: &OsStr| CString::new(name.as_bytes()).map_err(io::Error::from);
+        let mut directory = File::open(base)?;
+        for parent in parents {
+            directory = open_at(
+                &directory,
+                &c_name(parent)?,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => io::Error::other(format!(
+                    "path component {} is a symlink or not a directory; pass --allow-outside-paths to follow it",
+                    Path::new(parent).display()
+                )),
+                _ => error,
+            })?;
+        }
+        let last = c_name(last)?;
+        if !is_regular_at(&directory, &last)? {
+            return Err(io::Error::other(NOT_REGULAR));
+        }
+        let file = open_at(
+            &directory,
+            &last,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )?;
+        Self::from_open(file, limit)
+    }
+
     pub fn open(path: &Path, limit: u64) -> io::Result<Self> {
         if !fs::symlink_metadata(path)?.is_file() {
-            return Err(io::Error::other(
-                "expected a regular file, not a symlink or special file",
-            ));
+            return Err(io::Error::other(NOT_REGULAR));
         }
         // Check the opened file as well. In particular, a racing replacement
         // with a FIFO must not block open, and a final symlink must not be followed.
@@ -105,6 +198,10 @@ impl RegularFile {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
+        Self::from_open(file, limit)
+    }
+
+    fn from_open(file: File, limit: u64) -> io::Result<Self> {
         let before = file.metadata()?;
         if !before.is_file() {
             return Err(io::Error::other("expected a regular file"));
@@ -145,7 +242,16 @@ impl RegularFile {
         Ok(())
     }
 
-    pub fn digest(mut self, limit: u64) -> io::Result<(u64, String)> {
+    pub fn digest(self, limit: u64) -> io::Result<(u64, Sha256Hex)> {
+        self.copy_digest(limit, &mut io::sink())
+    }
+
+    /// Copies the file to `output` and returns the size and digest of the copied bytes.
+    pub fn copy_digest(
+        mut self,
+        limit: u64,
+        output: &mut impl Write,
+    ) -> io::Result<(u64, Sha256Hex)> {
         let mut hash = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
         let mut bytes: u64 = 0;
@@ -163,18 +269,24 @@ impl RegularFile {
                 .filter(|&total| total <= limit)
                 .ok_or_else(|| too_large(limit))?;
             hash.update(&buffer[..size]);
+            output.write_all(&buffer[..size])?;
         }
         self.check_after(bytes)?;
-        Ok((bytes, hex::encode(hash.finalize())))
+        Ok((bytes, Sha256Hex::finish(hash)))
+    }
+}
+
+impl RegularFile {
+    pub fn read(mut self) -> io::Result<(Vec<u8>, FileStamp)> {
+        let bytes = read_bounded(&mut self.file, MAX_INPUT_BYTES)?;
+        self.check_after(bytes.len() as u64)?;
+        let stamp = self.stamp();
+        Ok((bytes, stamp))
     }
 }
 
 pub fn read_path_with_meta(path: &Path) -> io::Result<(Vec<u8>, FileStamp)> {
-    let mut input = RegularFile::open(path, MAX_INPUT_BYTES)?;
-    let bytes = read_bounded(&mut input.file, MAX_INPUT_BYTES)?;
-    input.check_after(bytes.len() as u64)?;
-    let stamp = input.stamp();
-    Ok((bytes, stamp))
+    RegularFile::open(path, MAX_INPUT_BYTES)?.read()
 }
 
 pub fn read_path(path: &Path) -> io::Result<Vec<u8>> {
@@ -206,6 +318,42 @@ mod tests {
         assert_eq!(flags & libc::O_NONBLOCK, 0);
         let (bytes, _) = opened.digest(u64::MAX).unwrap();
         assert_eq!(bytes, 3);
+    }
+
+    #[test]
+    fn open_beneath_stays_inside_the_base_directory() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("base/sub")).unwrap();
+        fs::write(root.join("base/sub/in.txt"), "in").unwrap();
+        fs::write(root.join("out.txt"), "out").unwrap();
+        symlink("sub", root.join("base/link")).unwrap();
+        symlink("sub/in.txt", root.join("base/file-link")).unwrap();
+        symlink("base", root.join("base-link")).unwrap();
+        let open = |base: &str, path: &str| {
+            RegularFile::open_beneath(&root.join(base), Path::new(path), 16)
+        };
+        // The base itself may be reached through a symlink.
+        for base in ["base", "base-link"] {
+            let (bytes, _) = open(base, "./sub/in.txt").unwrap().read().unwrap();
+            assert_eq!(bytes, b"in");
+        }
+        let absolute = root.join("out.txt");
+        for (path, reason) in [
+            ("../out.txt", "must stay inside"),
+            ("sub/../../out.txt", "must stay inside"),
+            (absolute.to_str().unwrap(), "must stay inside"),
+            (".", "must stay inside"),
+            ("link/in.txt", "symlink or not a directory"),
+            ("sub/in.txt/x", "symlink or not a directory"),
+            ("file-link", "not a symlink or special file"),
+            ("sub", "expected a regular file"),
+            ("missing", "No such file"),
+        ] {
+            let error = open("base", path).unwrap_err().to_string();
+            assert!(error.contains(reason), "{path}: {error}");
+        }
     }
 
     #[test]

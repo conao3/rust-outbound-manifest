@@ -1,7 +1,4 @@
-mod error;
-mod files;
 mod grammar;
-mod manifest;
 mod output;
 
 use std::{
@@ -10,12 +7,21 @@ use std::{
     time::Duration,
 };
 
+use chrono::{DateTime, Utc};
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use outbound_manifest::{
+    digest::Sha256Hex,
+    error::{other, target, Result},
+    files,
+    manifest::{
+        Channel, CheckReport, Draft, NewManifest, PathPolicy, SealRequest, SignatureCheck,
+        VerifyOptions,
+    },
+    rules::parse_placeholder,
+};
 use serde::Serialize;
 use serde_json::Value;
 
-use error::{other, parameter, target, Result};
-use manifest::{Channel, NewManifest, VerifyOptions};
 use output::{OutputFormat, Response};
 
 #[derive(Parser)]
@@ -50,12 +56,18 @@ enum ManifestCommand {
     /// Check placeholders, recipients, and the body and attachment hashes
     #[command(name = "check-manifest")]
     Check(ManifestFileArgs),
+    /// Record the current attachment hashes in a manifest that has no approval
+    #[command(name = "refresh-manifest")]
+    Refresh(ManifestFileArgs),
     /// Show the recipients, body, attachments, and content hash for approval (use --output text to read it)
     #[command(name = "review-manifest")]
     Review(ManifestFileArgs),
     /// Record the user's explicit approval of the reviewed content hash. Run only after the user approved this exact content
     #[command(name = "seal-manifest")]
     Seal(SealManifestArgs),
+    /// Show the approval of a sealed manifest (--output text prints the exact statement to sign)
+    #[command(name = "describe-approval")]
+    DescribeApproval(ManifestFileArgs),
     /// Fail unless the current content matches the sealed approval. Run right before sending
     #[command(name = "verify-manifest")]
     Verify(VerifyManifestArgs),
@@ -90,6 +102,12 @@ struct CreateManifestArgs {
     /// Attachment paths relative to the manifest directory (space-separated)
     #[arg(long, num_args = 1..)]
     attachments: Vec<PathBuf>,
+    /// Placeholder markers that the message contains on purpose (space-separated)
+    #[arg(long, num_args = 1.., value_parser = parse_placeholder)]
+    allow_placeholders: Vec<String>,
+    /// Permit body and attachment paths outside the manifest directory or through symlinked directories
+    #[arg(long)]
+    allow_outside_paths: bool,
 }
 
 #[derive(Args)]
@@ -97,32 +115,68 @@ struct ManifestFileArgs {
     /// Path of the manifest JSON
     #[arg(long)]
     manifest_file: PathBuf,
+    /// Permit body and attachment paths outside the manifest directory or through symlinked directories
+    #[arg(long)]
+    allow_outside_paths: bool,
+}
+
+fn path_policy(allow_outside_paths: bool) -> PathPolicy {
+    if allow_outside_paths {
+        PathPolicy::AllowOutside
+    } else {
+        PathPolicy::ManifestDirectory
+    }
+}
+
+impl ManifestFileArgs {
+    fn load(&self) -> Result<Draft> {
+        Draft::load(&self.manifest_file, path_policy(self.allow_outside_paths))
+    }
+}
+
+fn parse_approved_at(value: &str) -> std::result::Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|_| "--approved-at must be RFC 3339".to_string())
 }
 
 #[derive(Args)]
 struct VerifyManifestArgs {
-    /// Path of the manifest JSON
-    #[arg(long)]
-    manifest_file: PathBuf,
+    #[command(flatten)]
+    manifest: ManifestFileArgs,
     /// Exact body text to compare against the approved BodySha256 (supports file:// and file:///dev/stdin)
-    #[arg(long, allow_hyphen_values = true, conflicts_with = "actual_body_file")]
+    #[arg(long, group = "actual")]
     actual_body: Option<String>,
     /// Path of a file (or `-` for stdin) whose raw bytes are compared against the approved BodySha256
-    #[arg(long, conflicts_with = "actual_body")]
+    #[arg(long, group = "actual")]
     actual_body_file: Option<PathBuf>,
+    /// Accept an actual body that differs only in its trailing line breaks
+    #[arg(long, requires = "actual")]
+    ignore_trailing_newlines: bool,
     /// Require the content digest stored separately at review time
-    #[arg(long, value_parser = manifest::parse_expected_digest)]
-    expected_content_sha256: Option<String>,
+    #[arg(long)]
+    expected_content_sha256: Option<Sha256Hex>,
     /// Reject approvals older than this many seconds or dated in the future
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     max_approval_age_seconds: Option<u64>,
+    /// SSH signature of the describe-approval statement, made with `ssh-keygen -Y sign -n outbound-manifest`
+    #[arg(long, requires = "trusted_keys_file")]
+    signature_file: Option<PathBuf>,
+    /// OpenSSH Ed25519 public keys that may approve, one per line
+    #[arg(long, requires = "signature_file")]
+    trusted_keys_file: Option<PathBuf>,
+    /// Require the approval in this ledger and record its single use
+    #[arg(long)]
+    ledger_file: Option<PathBuf>,
+    /// Copy the verified body and attachments into this new directory
+    #[arg(long)]
+    export_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
 struct SealManifestArgs {
-    /// Path of the manifest JSON
-    #[arg(long)]
-    manifest_file: PathBuf,
+    #[command(flatten)]
+    manifest: ManifestFileArgs,
     /// Who approved the content
     #[arg(long, default_value = "user")]
     approved_by: String,
@@ -130,11 +184,17 @@ struct SealManifestArgs {
     #[arg(long)]
     approval_note: String,
     /// Approval time in RFC 3339 (defaults to now)
+    #[arg(long, value_parser = parse_approved_at)]
+    approved_at: Option<DateTime<Utc>>,
+    /// ContentSha256 of the review that the user approved
     #[arg(long)]
-    approved_at: Option<String>,
-    /// Require this digest from the approved review before replacing the seal
-    #[arg(long, value_parser = manifest::parse_expected_digest)]
-    expected_content_sha256: Option<String>,
+    expected_content_sha256: Sha256Hex,
+    /// Replace the approval that the manifest already has
+    #[arg(long)]
+    reseal: bool,
+    /// Record the approval in this append-only ledger, which is created when missing
+    #[arg(long)]
+    ledger_file: Option<PathBuf>,
 }
 
 fn main() {
@@ -159,10 +219,24 @@ fn response<T: Serialize>(report: &T, text: Option<String>) -> Result<Response> 
     })
 }
 
+/// Logs sizes and digests only, never the payload or the approval note.
+fn log_debug(enabled: bool, name: &str, report: &CheckReport) {
+    if enabled {
+        let _ = writeln!(
+            io::stderr(),
+            "debug: manifest {name} completed (manifest={}, body_bytes={}, preamble={}, content_sha256={})",
+            report.manifest_file.display(),
+            report.body_bytes,
+            report.excluded_bytes > 0,
+            report.content_sha256
+        );
+    }
+}
+
 fn run() -> Result<()> {
     let mut root = Cli::command();
     root.build();
-    let (argv, stdin_consumed) = grammar::prepare(&root, std::env::args_os().collect())?;
+    let argv = grammar::prepare(&root, std::env::args_os().collect())?;
 
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
@@ -174,9 +248,10 @@ fn run() -> Result<()> {
     };
 
     let Command::Manifest(command) = cli.command;
-    let (name, response, debug) = match command {
+    let debug = cli.debug;
+    let (name, response) = match command {
         ManifestCommand::Create(args) => {
-            let (report, debug) = manifest::create_with_debug(
+            let checked = Draft::create(
                 &args.manifest_file,
                 NewManifest {
                     channel: args.channel,
@@ -187,74 +262,89 @@ fn run() -> Result<()> {
                     subject: args.subject,
                     body_file: args.body_file,
                     attachments: args.attachments,
+                    allow_placeholders: args.allow_placeholders,
                 },
+                path_policy(args.allow_outside_paths),
             )?;
-            ("create-manifest", response(&report, None)?, debug)
+            log_debug(debug, "create-manifest", checked.report());
+            ("create-manifest", response(checked.report(), None)?)
         }
         ManifestCommand::Check(args) => {
-            let (report, debug) =
-                manifest::check_with_debug(&manifest::load(&args.manifest_file)?)?;
-            ("check-manifest", response(&report, None)?, debug)
+            let checked = args.load()?.check()?;
+            log_debug(debug, "check-manifest", checked.report());
+            ("check-manifest", response(checked.report(), None)?)
+        }
+        ManifestCommand::Refresh(args) => {
+            let checked = args.load()?.refresh()?;
+            log_debug(debug, "refresh-manifest", checked.report());
+            ("refresh-manifest", response(checked.report(), None)?)
         }
         ManifestCommand::Review(args) => {
-            let (report, debug) =
-                manifest::review_with_debug(&manifest::load(&args.manifest_file)?)?;
-            let text = report.to_markdown();
-            ("review-manifest", response(&report, Some(text))?, debug)
+            let checked = args.load()?.check()?;
+            log_debug(debug, "review-manifest", checked.report());
+            let review = checked.review();
+            (
+                "review-manifest",
+                response(&review, Some(review.to_markdown()))?,
+            )
         }
         ManifestCommand::Seal(args) => {
-            let (report, debug) = manifest::seal_with_debug(
-                &args.manifest_file,
+            let mut request = SealRequest::new(
                 args.approved_by,
                 args.approval_note,
                 args.approved_at,
-                args.expected_content_sha256.as_deref(),
+                args.expected_content_sha256,
             )?;
-            ("seal-manifest", response(&report, None)?, debug)
+            request.reseal = args.reseal;
+            request.ledger_file = args.ledger_file;
+            let sealed = args.manifest.load()?.check()?.seal(request)?;
+            log_debug(debug, "seal-manifest", sealed.report());
+            ("seal-manifest", response(&sealed.approval()?, None)?)
+        }
+        ManifestCommand::DescribeApproval(args) => {
+            let sealed = args.load()?.check()?.into_sealed()?;
+            log_debug(debug, "describe-approval", sealed.report());
+            let approval = sealed.approval()?;
+            let statement = approval.approval_statement.clone();
+            ("describe-approval", response(&approval, Some(statement))?)
         }
         ManifestCommand::Verify(args) => {
-            let actual_bytes = match (args.actual_body, args.actual_body_file) {
-                (Some(body), None) => Some(body.into_bytes()),
-                (None, Some(path)) => {
-                    let bytes = if path == Path::new("-") {
-                        if stdin_consumed {
-                            return Err(parameter(
-                                "Error parsing parameter: standard input cannot be read more than once in a single command",
-                            ));
-                        }
-                        files::read_bounded(io::stdin().lock(), files::MAX_INPUT_BYTES)
-                            .map_err(|error| target(format!("stdin: {error}")))?
-                    } else {
-                        files::read_path(&path)
-                            .map_err(|error| target(format!("{}: {error}", path.display())))?
-                    };
-                    Some(bytes)
-                }
+            let actual_body = match (args.actual_body, args.actual_body_file) {
+                (Some(body), _) => Some(body.into_bytes()),
+                (None, Some(path)) if path == Path::new("-") => Some(
+                    files::read_bounded(io::stdin().lock(), files::MAX_INPUT_BYTES)
+                        .map_err(|error| target(format!("stdin: {error}")))?,
+                ),
+                (None, Some(path)) => Some(
+                    files::read_path(&path)
+                        .map_err(|error| target(format!("{}: {error}", path.display())))?,
+                ),
                 (None, None) => None,
-                (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
             };
-            let (report, debug) = manifest::verify_with_debug(
-                &manifest::load(&args.manifest_file)?,
-                VerifyOptions {
-                    actual_body: actual_bytes.as_deref(),
-                    expected_digest: args.expected_content_sha256.as_deref(),
-                    max_approval_age: args.max_approval_age_seconds.map(Duration::from_secs),
-                },
-            )?;
-            let text = report.body.clone();
-            ("verify-manifest", response(&report, Some(text))?, debug)
+            let signature = args
+                .signature_file
+                .as_deref()
+                .zip(args.trusted_keys_file.as_deref())
+                .map(|(signature_file, trusted_keys_file)| SignatureCheck {
+                    signature_file,
+                    trusted_keys_file,
+                });
+            let sealed = args.manifest.load()?.check()?.into_sealed()?;
+            let summary = sealed.report().clone();
+            let verified = sealed.verify(VerifyOptions {
+                actual_body: actual_body.as_deref(),
+                ignore_trailing_newlines: args.ignore_trailing_newlines,
+                expected_digest: args.expected_content_sha256.as_ref(),
+                max_approval_age: args.max_approval_age_seconds.map(Duration::from_secs),
+                signature,
+                ledger_file: args.ledger_file.as_deref(),
+                export_dir: args.export_dir.as_deref(),
+            })?;
+            log_debug(debug, "verify-manifest", &summary);
+            let text = verified.body().to_string();
+            ("verify-manifest", response(verified.report(), Some(text))?)
         }
     };
-    if cli.debug {
-        let _ = writeln!(
-            io::stderr(),
-            "debug: manifest {name} completed (manifest={}, body_bytes={}, preamble={}, content_sha256={})",
-            debug.manifest_file.display(),
-            debug.body_bytes,
-            debug.has_preamble,
-            debug.content_sha256
-        );
-    }
     let rendered = output::render(&grammar::pascal_case(name), response, cli.output)?;
     match io::stdout().lock().write_all(rendered.as_bytes()) {
         Ok(()) => Ok(()),

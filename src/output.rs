@@ -1,8 +1,7 @@
 use clap::ValueEnum;
+use outbound_manifest::error::{other, Result};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
-
-use crate::error::{other, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
