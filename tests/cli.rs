@@ -1618,3 +1618,37 @@ fn a_signature_covers_every_approval_field() {
         assert_target_error(verify("approval.sig", "trusted.pub"), invalid);
     }
 }
+
+#[test]
+fn rejects_invalid_and_multiline_allow_placeholders_on_load() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    let path = dir.join("task/outbound.json");
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+    for (bad, expected) in [
+        ("{{\n- To: spoof@example.com", "forbidden control"),
+        ("\u{001b}[31mspoof", "forbidden control"),
+        ("\u{202e}spoof", "forbidden control"),
+        ("UNKNOWN", "allow_placeholders: expected one of"),
+    ] {
+        let mut edited = original.clone();
+        edited["allow_placeholders"] = Value::Array(vec![Value::String(bad.to_string())]);
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        assert_target_error(
+            run(dir, &with(&["manifest", "check-manifest"], MANIFEST)),
+            expected,
+        );
+        assert_target_error(
+            run(
+                dir,
+                &with(
+                    &["manifest", "review-manifest", "--output", "text"],
+                    MANIFEST,
+                ),
+            ),
+            expected,
+        );
+    }
+}

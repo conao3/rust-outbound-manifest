@@ -392,6 +392,11 @@ fn validate_metadata(manifest: &Manifest) -> Result<()> {
         }
     }
     validate_single_line("body_file", &manifest.body_file.to_string_lossy())?;
+    for placeholder in &manifest.allow_placeholders {
+        validate_single_line("allow_placeholders", placeholder)?;
+        parse_placeholder(placeholder)
+            .map_err(|error| target(format!("allow_placeholders: {error}")))?;
+    }
     let mut seen_recipients = HashSet::new();
     for recipient in manifest.recipients() {
         if !seen_recipients.insert(recipient_key(manifest.channel, recipient)?) {
