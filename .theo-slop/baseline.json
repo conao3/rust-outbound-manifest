@@ -1,0 +1,58 @@
+{
+  "base": "7c9b5154fe00d4484e888dbd02461725f7ba069c",
+  "environment": "Codex Cloud x86_64 Linux, rustc 1.96.0, direct Cargo, Nix unavailable",
+  "command": "CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --locked",
+  "clock": "Python perf_counter_ns around each subprocess, captured output",
+  "conditions": "Dependencies prefetched. First run includes compilation. Some runs overlap release compilation or benchmarking. Use for flake detection, not speedup estimates.",
+  "wall_ns": [
+    61834294819,
+    3778332455,
+    3392467544,
+    3778264602,
+    3095526909,
+    2845176223,
+    3447626701,
+    3578638502,
+    2809003790,
+    2910796073
+  ],
+  "warm_median_ns": 3392467544,
+  "exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "passed_per_run": {
+    "library": 34,
+    "binary": 9,
+    "cli": 35,
+    "doctest": 1
+  },
+  "failed": 0,
+  "ignored": 0,
+  "observed_flakes": [],
+  "post_test_build": {
+    "command": "CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo build --locked",
+    "wall_ns": [
+      7218206151,
+      126378875,
+      122276375,
+      149623798,
+      163854859
+    ],
+    "exit_codes": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  }
+}

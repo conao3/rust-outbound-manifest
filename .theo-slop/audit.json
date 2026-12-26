@@ -1,0 +1,92 @@
+{
+  "base": "7c9b5154fe00d4484e888dbd02461725f7ba069c",
+  "stage": "1, independent verification pending",
+  "files": [
+    "src/approval.rs",
+    "src/digest.rs",
+    "src/error.rs",
+    "src/export.rs",
+    "src/files.rs",
+    "src/grammar.rs",
+    "src/ledger.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/manifest.rs",
+    "src/output.rs",
+    "src/rules.rs",
+    "tests/cli.rs",
+    "lean/OutboundManifest.lean"
+  ],
+  "count": 9,
+  "findings": [
+    {
+      "id": "S01",
+      "category": "bug",
+      "location": "src/ledger.rs:74,138-145",
+      "title": "Ledger writes can exceed the read limit",
+      "evidence": "A valid ledger at 16 MiB passes read_bounded. Appending a nonempty JSON line succeeds, but the next open rejects the entire ledger. Check projected size under the lock before any dependent write. Test the exact limit and one byte over.",
+      "verification": "Temporary ledger::audit_ledger_limit test passes. A valid line padded with JSON whitespace before LF to exactly 16 MiB accepts a distinct approval append. The next consume fails the input limit."
+    },
+    {
+      "id": "S02",
+      "category": "duplicate logic",
+      "location": "src/export.rs:30, src/ledger.rs:43, src/manifest.rs:295",
+      "title": "Three identical path error helpers",
+      "evidence": "Each formats the path and error into a target error. A crate-private helper can preserve the same display string and exit code 254."
+    },
+    {
+      "id": "S03",
+      "category": "duplicate work",
+      "location": "src/manifest.rs:841-842, src/approval.rs:63-65",
+      "title": "Approval report serializes the statement twice",
+      "evidence": "Approval::id calls statement, then the report requests the same statement again. Compute the ID from the exact returned bytes including the final newline. Keep the standalone ID operation for ledger callers."
+    },
+    {
+      "id": "S04",
+      "category": "wrapper",
+      "location": "src/main.rs:211-217",
+      "title": "Single-use to_value wrapper",
+      "evidence": "Only response calls this private helper. The conversion and error mapping fit directly in the value initializer."
+    },
+    {
+      "id": "S05",
+      "category": "test overlap",
+      "location": "src/manifest.rs:1195,1273",
+      "title": "Two identical TODO fixtures",
+      "evidence": "Both write the same body and check the same draft failure. A combined test must assert both the diagnostic and exit code 254."
+    },
+    {
+      "id": "S06",
+      "category": "test overlap",
+      "location": "tests/cli.rs:182-189",
+      "title": "Repeated leaf help process",
+      "evidence": "The loop already captures seal-manifest help. Check the approval-note option on that output while retaining usage and status checks at every level."
+    },
+    {
+      "id": "S07",
+      "category": "redundant assertion",
+      "location": "tests/cli.rs:13-21,554-555,607-608",
+      "title": "Socket success status checked twice",
+      "evidence": "Both stdin cases assert status zero immediately before json checks it with stderr context. Keep the parsed ActualBodyVerified checks."
+    },
+    {
+      "id": "S08",
+      "category": "weak assertion",
+      "location": "src/output.rs:244-249",
+      "title": "Wide character alignment can pass with no rows",
+      "evidence": "windows(2).all is true for zero or one line. Assert that both sample lines appear before comparing widths. The property test checks a minimum height independently."
+    },
+    {
+      "id": "S09",
+      "category": "repetitive comment",
+      "location": "src/manifest.rs:1470,1477",
+      "title": "Comments restate the adjacent fixtures and assertions",
+      "evidence": "The empty attachment and schema 2 cases each spell out the input and expected 254 in code. Preserve the separate explanation of separator whitespace."
+    }
+  ],
+  "negative_checks": [
+    "No wholly infallible test identified.",
+    "No dead legacy path identified. The historical schema fixture tests compatibility.",
+    "No fixed sleeps or victim sleeps found."
+  ]
+}

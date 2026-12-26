@@ -1,0 +1,435 @@
+outbound_manifest 0.2.1 | Unix | public declarations and inherent methods
+Private fields and function bodies omitted. Types use source module imports.
+
+pub mod approval
+pub const SIGNATURE_NAMESPACE: &str = "outbound-manifest";
+#[derive(Clone, Copy, Debug)]
+pub struct SignatureCheck<'a> {
+    pub signature_file: &'a Path,
+    pub trusted_keys_file: &'a Path,
+}
+
+pub mod digest
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Sha256Hex(/* private */);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseSha256Error;
+impl fmt::Display for ParseSha256Error
+impl std::error::Error for ParseSha256Error
+impl Sha256Hex
+    pub fn of(bytes: &[u8]) -> Self
+    pub fn as_str(&self) -> &str
+impl FromStr for Sha256Hex (Err = ParseSha256Error)
+impl fmt::Display for Sha256Hex
+
+pub mod error
+#[derive(Debug)]
+pub enum Error {
+    Parameter(String),
+    Target(String),
+    Other(String),
+}
+impl Error
+    pub fn exit_code(&self) -> i32
+    pub fn message(&self) -> &str
+impl fmt::Display for Error
+impl std::error::Error for Error
+pub type Result<T> = std::result::Result<T, Error>;
+pub fn parameter(message: impl Into<String>) -> Error
+pub fn target(message: impl Into<String>) -> Error
+pub fn other(message: impl Into<String>) -> Error
+
+pub mod files
+pub const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
+pub fn read_bounded(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>>
+pub fn utf8(bytes: Vec<u8>) -> io::Result<String>
+#[derive(Clone, Debug)]
+pub struct FileStamp {
+}
+impl FileStamp
+    pub fn identity(&self) -> (u64, u64)
+    pub fn permissions(&self) -> &Permissions
+    pub fn matches_metadata(&self, metadata: &Metadata) -> bool
+#[derive(Debug)]
+pub struct RegularFile {
+}
+impl RegularFile
+    pub fn open_beneath(base: &Path, path: &Path, limit: u64) -> io::Result<Self>
+    pub fn open(path: &Path, limit: u64) -> io::Result<Self>
+    pub fn identity(&self) -> (u64, u64)
+    pub fn stamp(&self) -> FileStamp
+    pub fn digest(self, limit: u64) -> io::Result<(u64, Sha256Hex)>
+    pub fn copy_digest( mut self, limit: u64, output: &mut impl Write, ) -> io::Result<(u64, Sha256Hex)>
+impl RegularFile
+    pub fn read(mut self) -> io::Result<(Vec<u8>, FileStamp)>
+pub fn read_path_with_meta(path: &Path) -> io::Result<(Vec<u8>, FileStamp)>
+pub fn read_path(path: &Path) -> io::Result<Vec<u8>>
+
+pub mod manifest
+pub use crate::approval::SignatureCheck;
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[clap(rename_all = "snake_case")]
+pub enum Channel {
+    Email,
+    Slack,
+    Discord,
+    Social,
+    Form,
+}
+impl Channel
+    pub fn as_str(self) -> &'static str
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathPolicy {
+    ManifestDirectory,
+    AllowOutside,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CheckReport {
+    pub manifest_file: PathBuf,
+    pub channel: String,
+    pub context: String,
+    pub recipients: usize,
+    pub body_bytes: u64,
+    pub body_sha256: Sha256Hex,
+    pub excluded_bytes: u64,
+    pub attachments: Vec<AttachmentReport>,
+    pub content_sha256: Sha256Hex,
+    pub sealed: bool,
+    pub seal_matches_content: Option<bool>,
+}
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AttachmentReport {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: Sha256Hex,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ReviewReport {
+    pub manifest_file: PathBuf,
+    pub channel: String,
+    pub context: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: Option<String>,
+    pub allow_placeholders: Vec<String>,
+    pub body_file: PathBuf,
+    pub excluded_bytes: u64,
+    pub attachments: Vec<AttachmentReport>,
+    pub body: String,
+    pub content_sha256: Sha256Hex,
+    pub sealed: bool,
+    pub seal_matches_content: Option<bool>,
+}
+impl ReviewReport
+    pub fn to_markdown(&self) -> String
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct VerifyReport {
+    pub manifest_file: PathBuf,
+    pub channel: String,
+    pub context: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: Option<String>,
+    pub recipients: usize,
+    pub body_bytes: u64,
+    pub body_sha256: Sha256Hex,
+    pub body: String,
+    pub attachments: Vec<AttachmentReport>,
+    pub content_sha256: Sha256Hex,
+    pub sealed: bool,
+    pub approved_by: String,
+    pub approved_at: String,
+    pub approval_note: String,
+    pub approval_age_seconds: i64,
+    pub approval_id: Sha256Hex,
+    pub actual_body_verified: bool,
+    pub actual_body_exact: Option<bool>,
+    pub signature_verified: bool,
+    pub signer_fingerprint: Option<String>,
+    pub ledger_recorded: bool,
+    pub exported_body_file: Option<PathBuf>,
+    pub exported_attachments: Vec<PathBuf>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ApprovalReport {
+    pub manifest_file: PathBuf,
+    pub approved_by: String,
+    pub approved_at: String,
+    pub approval_note: String,
+    pub content_sha256: Sha256Hex,
+    pub approval_id: Sha256Hex,
+    pub approval_statement: String,
+}
+pub struct NewManifest {
+    pub channel: Channel,
+    pub context: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: Option<String>,
+    pub body_file: PathBuf,
+    pub attachments: Vec<PathBuf>,
+    pub allow_placeholders: Vec<String>,
+}
+#[derive(Debug)]
+pub struct Draft(/* private */);
+impl Draft
+    pub fn load(path: &Path, policy: PathPolicy) -> Result<Self>
+    pub fn create(path: &Path, input: NewManifest, policy: PathPolicy) -> Result<Checked>
+    pub fn check(self) -> Result<Checked>
+    pub fn refresh(self) -> Result<Checked>
+#[derive(Clone, Debug)]
+pub struct SealRequest {
+    pub reseal: bool,
+    pub ledger_file: Option<PathBuf>,
+}
+impl SealRequest
+    pub fn new( approved_by: String, approval_note: String, approved_at: Option<DateTime<Utc>>, expected_digest: Sha256Hex, ) -> Result<Self>
+#[derive(Debug)]
+pub struct Checked {
+}
+impl Checked
+    pub fn report(&self) -> &CheckReport
+    pub fn review(&self) -> ReviewReport
+    pub fn seal(mut self, request: SealRequest) -> Result<Sealed>
+    pub fn into_sealed(self) -> Result<Sealed>
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VerifyOptions<'a> {
+    pub actual_body: Option<&'a [u8]>,
+    pub ignore_trailing_newlines: bool,
+    pub expected_digest: Option<&'a Sha256Hex>,
+    pub max_approval_age: Option<Duration>,
+    pub signature: Option<SignatureCheck<'a>>,
+    pub ledger_file: Option<&'a Path>,
+    pub export_dir: Option<&'a Path>,
+}
+#[derive(Debug)]
+pub struct Sealed {
+}
+impl Sealed
+    pub fn report(&self) -> &CheckReport
+    pub fn approval(&self) -> Result<ApprovalReport>
+    pub fn verify(self, options: VerifyOptions<'_>) -> Result<Verified>
+#[derive(Debug)]
+pub struct Verified(/* private */);
+impl Verified
+    pub fn report(&self) -> &VerifyReport
+    pub fn body(&self) -> &str
+
+pub mod rules
+pub const PLACEHOLDERS: [&str; 7] = ["TODO", "TBD", "FIXME", "{{", "}}", "<insert", "[要確認]"];
+pub struct BodyDocument<'a> {
+    pub preamble: Option<&'a str>,
+    pub body: &'a str,
+}
+pub fn validate_single_line(field: &str, value: &str) -> Result<()>
+pub fn validate_body_chars(body: &str) -> Result<()>
+pub fn is_effectively_empty(value: &str) -> bool
+pub fn split_body(raw: &str) -> BodyDocument<'_>
+pub fn basic_email_valid(address: &str) -> bool
+pub fn mailbox_address(mailbox: &str) -> Option<&str>
+pub fn recipient_key(channel: Channel, recipient: &str) -> Result<String>
+pub fn parse_placeholder(value: &str) -> std::result::Result<String, String>
+pub fn placeholder_hits(value: &str, allow: &[String]) -> Vec<&'static str>
+pub fn check_approval_age(
+    approved_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    limit: Duration,
+) -> Result<()>
+pub fn trim_trailing_newlines(mut bytes: &[u8]) -> &[u8]
+
+CLI help
+Review, seal, and verify external communications
+
+Usage: outbound-manifest [OPTIONS] <COMMAND>
+
+Commands:
+  manifest  Create, check, review, seal, and verify outbound manifests
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Create, check, review, seal, and verify outbound manifests
+
+Usage: outbound-manifest manifest [OPTIONS] <COMMAND>
+
+Commands:
+  create-manifest    Write a new manifest that fixes the channel, context, recipients, subject, body file, and attachments
+  check-manifest     Check placeholders, recipients, and the body and attachment hashes
+  refresh-manifest   Record the current attachment hashes in a manifest that has no approval
+  review-manifest    Show the recipients, body, attachments, and content hash for approval (use --output text to read it)
+  seal-manifest      Record the user's explicit approval of the reviewed content hash. Run only after the user approved this exact content
+  describe-approval  Show the approval of a sealed manifest (--output text prints the exact statement to sign)
+  verify-manifest    Fail unless the current content matches the sealed approval. Run right before sending
+  help               Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Write a new manifest that fixes the channel, context, recipients, subject, body file, and attachments
+
+Usage: outbound-manifest manifest create-manifest [OPTIONS] --manifest-file <MANIFEST_FILE> --channel <CHANNEL> --context <CONTEXT> --body-file <BODY_FILE>
+
+Options:
+      --manifest-file <MANIFEST_FILE>
+          Path of the manifest JSON to create
+      --channel <CHANNEL>
+          Channel of the outbound message [possible values: email, slack, discord, social, form]
+      --context <CONTEXT>
+          The exact thread, channel, account, or form the message goes to
+      --to <TO>...
+          Recipients (space-separated)
+      --cc <CC>...
+          Cc recipients (space-separated)
+      --bcc <BCC>...
+          Bcc recipients (space-separated)
+      --subject <SUBJECT>
+          Subject (required for email)
+      --body-file <BODY_FILE>
+          Path of the body file, relative to the manifest directory. Only the text below the first `---` line is the body
+      --attachments <ATTACHMENTS>...
+          Attachment paths relative to the manifest directory (space-separated)
+      --allow-placeholders <ALLOW_PLACEHOLDERS>...
+          Placeholder markers that the message contains on purpose (space-separated)
+      --allow-outside-paths
+          Permit body and attachment paths outside the manifest directory or through symlinked directories
+  -h, --help
+          Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Check placeholders, recipients, and the body and attachment hashes
+
+Usage: outbound-manifest manifest check-manifest [OPTIONS] --manifest-file <MANIFEST_FILE>
+
+Options:
+      --manifest-file <MANIFEST_FILE>  Path of the manifest JSON
+      --allow-outside-paths            Permit body and attachment paths outside the manifest directory or through symlinked directories
+  -h, --help                           Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Record the current attachment hashes in a manifest that has no approval
+
+Usage: outbound-manifest manifest refresh-manifest [OPTIONS] --manifest-file <MANIFEST_FILE>
+
+Options:
+      --manifest-file <MANIFEST_FILE>  Path of the manifest JSON
+      --allow-outside-paths            Permit body and attachment paths outside the manifest directory or through symlinked directories
+  -h, --help                           Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Show the recipients, body, attachments, and content hash for approval (use --output text to read it)
+
+Usage: outbound-manifest manifest review-manifest [OPTIONS] --manifest-file <MANIFEST_FILE>
+
+Options:
+      --manifest-file <MANIFEST_FILE>  Path of the manifest JSON
+      --allow-outside-paths            Permit body and attachment paths outside the manifest directory or through symlinked directories
+  -h, --help                           Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Record the user's explicit approval of the reviewed content hash. Run only after the user approved this exact content
+
+Usage: outbound-manifest manifest seal-manifest [OPTIONS] --manifest-file <MANIFEST_FILE> --approval-note <APPROVAL_NOTE> --expected-content-sha256 <EXPECTED_CONTENT_SHA256>
+
+Options:
+      --manifest-file <MANIFEST_FILE>
+          Path of the manifest JSON
+      --allow-outside-paths
+          Permit body and attachment paths outside the manifest directory or through symlinked directories
+      --approved-by <APPROVED_BY>
+          Who approved the content [default: user]
+      --approval-note <APPROVAL_NOTE>
+          Where and how the approval was given
+      --approved-at <APPROVED_AT>
+          Approval time in RFC 3339 (defaults to now)
+      --expected-content-sha256 <EXPECTED_CONTENT_SHA256>
+          ContentSha256 of the review that the user approved
+      --reseal
+          Replace the approval that the manifest already has
+      --ledger-file <LEDGER_FILE>
+          Record the approval in this append-only ledger, which is created when missing
+  -h, --help
+          Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Show the approval of a sealed manifest (--output text prints the exact statement to sign)
+
+Usage: outbound-manifest manifest describe-approval [OPTIONS] --manifest-file <MANIFEST_FILE>
+
+Options:
+      --manifest-file <MANIFEST_FILE>  Path of the manifest JSON
+      --allow-outside-paths            Permit body and attachment paths outside the manifest directory or through symlinked directories
+  -h, --help                           Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
+
+Fail unless the current content matches the sealed approval. Run right before sending
+
+Usage: outbound-manifest manifest verify-manifest [OPTIONS] --manifest-file <MANIFEST_FILE>
+
+Options:
+      --manifest-file <MANIFEST_FILE>
+          Path of the manifest JSON
+      --allow-outside-paths
+          Permit body and attachment paths outside the manifest directory or through symlinked directories
+      --actual-body <ACTUAL_BODY>
+          Exact body text to compare against the approved BodySha256 (supports file:// and file:///dev/stdin)
+      --actual-body-file <ACTUAL_BODY_FILE>
+          Path of a file (or `-` for stdin) whose raw bytes are compared against the approved BodySha256
+      --ignore-trailing-newlines
+          Accept an actual body that differs only in its trailing line breaks
+      --expected-content-sha256 <EXPECTED_CONTENT_SHA256>
+          Require the content digest stored separately at review time
+      --max-approval-age-seconds <MAX_APPROVAL_AGE_SECONDS>
+          Reject approvals older than this many seconds or dated in the future
+      --signature-file <SIGNATURE_FILE>
+          SSH signature of the describe-approval statement, made with `ssh-keygen -Y sign -n outbound-manifest`
+      --trusted-keys-file <TRUSTED_KEYS_FILE>
+          OpenSSH Ed25519 public keys that may approve, one per line
+      --ledger-file <LEDGER_FILE>
+          Require the approval in this ledger and record its single use
+      --export-dir <EXPORT_DIR>
+          Copy the verified body and attachments into this new directory
+  -h, --help
+          Print help
+
+Global Options:
+      --output <OUTPUT>  Output format [default: json] [possible values: json, text, table]
+      --debug            Print debug logs to stderr
