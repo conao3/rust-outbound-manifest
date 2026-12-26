@@ -1192,10 +1192,12 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_placeholder_is_rejected() {
+    fn unresolved_placeholder_is_a_target_error() {
         let (directory, path) = fixture();
         fs::write(directory.path().join("body.md"), "Hello TODO\n").unwrap();
-        assert!(error_message(check(load(&path).unwrap())).contains("unresolved placeholder"));
+        let error = check(load(&path).unwrap()).unwrap_err();
+        assert!(error.message().contains("unresolved placeholder"));
+        assert_eq!(error.exit_code(), 254);
     }
 
     #[test]
@@ -1267,14 +1269,6 @@ mod tests {
         let (directory, path) = fixture();
         fs::write(directory.path().join("contract.pdf"), b"different").unwrap();
         assert!(error_message(check(load(&path).unwrap())).contains("attachment sha256 mismatch"));
-    }
-
-    #[test]
-    fn check_failures_are_target_errors() {
-        let (directory, path) = fixture();
-        fs::write(directory.path().join("body.md"), "Hello TODO\n").unwrap();
-        let error = check(load(&path).unwrap()).unwrap_err();
-        assert_eq!(error.exit_code(), 254);
     }
 
     #[test]

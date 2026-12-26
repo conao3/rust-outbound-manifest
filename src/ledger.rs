@@ -37,7 +37,7 @@ struct Entry {
 pub(crate) struct Pending {
     path: PathBuf,
     file: File,
-    entry: Entry,
+    line: Vec<u8>,
 }
 
 fn failure(path: &Path, error: impl std::fmt::Display) -> Error {
@@ -45,7 +45,7 @@ fn failure(path: &Path, error: impl std::fmt::Display) -> Error {
 }
 
 /// Opens, locks, and parses the ledger. The lock covers the read, the checks, and the append.
-fn open(path: &Path, create: bool) -> Result<(File, Vec<Entry>)> {
+fn open(path: &Path, create: bool) -> Result<(File, u64, Vec<Entry>)> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => {
             return Err(failure(
@@ -86,40 +86,73 @@ fn open(path: &Path, create: bool) -> Result<(File, Vec<Entry>)> {
             })
         })
         .collect::<Result<_>>()?;
-    Ok((file, entries))
+    Ok((file, raw.len() as u64, entries))
 }
 
-fn pending(
-    path: &Path,
-    file: File,
-    event: Event,
-    id: &Sha256Hex,
-    content_sha256: &Sha256Hex,
-) -> Pending {
-    Pending {
+/// Serializes an entry and checks that the ledger stays readable with it appended.
+fn pending(path: &Path, file: File, size: u64, entry: &Entry) -> Result<Pending> {
+    let mut line = serde_json::to_vec(entry).map_err(|error| other(error.to_string()))?;
+    line.push(b'\n');
+    if size + line.len() as u64 > files::MAX_INPUT_BYTES {
+        return Err(failure(
+            path,
+            format!(
+                "ledger has no room for another entry within the {}-byte limit",
+                files::MAX_INPUT_BYTES
+            ),
+        ));
+    }
+    Ok(Pending {
         path: path.to_path_buf(),
         file,
-        entry: Entry {
-            event,
-            at: Utc::now(),
-            approval_id: id.to_string(),
-            content_sha256: content_sha256.to_string(),
-        },
+        line,
+    })
+}
+
+fn entry(event: Event, at: DateTime<Utc>, id: &Sha256Hex, content_sha256: &Sha256Hex) -> Entry {
+    Entry {
+        event,
+        at,
+        approval_id: id.to_string(),
+        content_sha256: content_sha256.to_string(),
     }
 }
 
 /// Prepares to record a new approval, creating the ledger when it does not exist.
 pub(crate) fn approve(path: &Path, id: &Sha256Hex, content_sha256: &Sha256Hex) -> Result<Pending> {
-    let (file, entries) = open(path, true)?;
+    approve_at(path, Utc::now, id, content_sha256)
+}
+
+fn approve_at(
+    path: &Path,
+    now: fn() -> DateTime<Utc>,
+    id: &Sha256Hex,
+    content_sha256: &Sha256Hex,
+) -> Result<Pending> {
+    let (file, size, entries) = open(path, true)?;
     if entries.iter().any(|entry| entry.approval_id == id.as_str()) {
         return Err(failure(path, "approval is already recorded"));
     }
-    Ok(pending(path, file, Event::Approved, id, content_sha256))
+    pending(
+        path,
+        file,
+        size,
+        &entry(Event::Approved, now(), id, content_sha256),
+    )
 }
 
 /// Prepares to use a recorded approval, which succeeds once.
 pub(crate) fn consume(path: &Path, id: &Sha256Hex, content_sha256: &Sha256Hex) -> Result<Pending> {
-    let (file, entries) = open(path, false)?;
+    consume_at(path, Utc::now, id, content_sha256)
+}
+
+fn consume_at(
+    path: &Path,
+    now: fn() -> DateTime<Utc>,
+    id: &Sha256Hex,
+    content_sha256: &Sha256Hex,
+) -> Result<Pending> {
+    let (file, size, entries) = open(path, false)?;
     let recorded = |event| {
         entries
             .iter()
@@ -131,15 +164,18 @@ pub(crate) fn consume(path: &Path, id: &Sha256Hex, content_sha256: &Sha256Hex) -
     if recorded(Event::Used) {
         return Err(failure(path, "approval was already used"));
     }
-    Ok(pending(path, file, Event::Used, id, content_sha256))
+    pending(
+        path,
+        file,
+        size,
+        &entry(Event::Used, now(), id, content_sha256),
+    )
 }
 
 impl Pending {
     pub fn commit(mut self) -> Result<()> {
-        let mut line = serde_json::to_vec(&self.entry).map_err(|error| other(error.to_string()))?;
-        line.push(b'\n');
         self.file
-            .write_all(&line)
+            .write_all(&self.line)
             .and_then(|()| self.file.sync_all())
             .and_then(|()| File::open(files::parent_dir(&self.path))?.sync_all())
             .map_err(|error| failure(&self.path, error))
@@ -170,6 +206,51 @@ mod tests {
         let used = consume(&path, &id, &content).err().unwrap();
         assert!(used.message().contains("already used"));
         assert_eq!(used.exit_code(), 254);
+    }
+
+    #[test]
+    fn an_entry_must_fit_within_the_read_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ledger.jsonl");
+        let id = Sha256Hex::of(b"approval");
+        let other = Sha256Hex::of(b"other");
+        let at = DateTime::UNIX_EPOCH;
+        let recorded = serde_json::to_string(&entry(Event::Approved, at, &id, &id)).unwrap();
+        type Prepare = fn(&Path, fn() -> DateTime<Utc>, &Sha256Hex, &Sha256Hex) -> Result<Pending>;
+        for (event, prepare, id, repeated) in [
+            (
+                Event::Approved,
+                approve_at as Prepare,
+                &other,
+                "already recorded",
+            ),
+            (Event::Used, consume_at, &id, "already used"),
+        ] {
+            let line = serde_json::to_string(&entry(event, at, id, id)).unwrap();
+            let room = files::MAX_INPUT_BYTES as usize - (line.len() + 1);
+            let ledger =
+                |size: usize| format!("{recorded}{}\n", " ".repeat(size - 1 - recorded.len()));
+
+            let full = ledger(room + 1);
+            fs::write(&path, &full).unwrap();
+            let error = prepare(&path, || DateTime::UNIX_EPOCH, id, id)
+                .err()
+                .unwrap();
+            assert!(error.message().contains("no room"), "{error}");
+            assert_eq!(error.exit_code(), 254);
+            assert!(fs::read_to_string(&path).unwrap() == full);
+
+            fs::write(&path, ledger(room)).unwrap();
+            prepare(&path, || DateTime::UNIX_EPOCH, id, id)
+                .unwrap()
+                .commit()
+                .unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), files::MAX_INPUT_BYTES);
+            let error = prepare(&path, || DateTime::UNIX_EPOCH, id, id)
+                .err()
+                .unwrap();
+            assert!(error.message().contains(repeated), "{error}");
+        }
     }
 
     #[test]

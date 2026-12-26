@@ -244,6 +244,13 @@ mod tests {
     fn table_aligns_wide_characters() {
         let mut out = String::new();
         table("Review", &json!({"Body": "本文\nab"}), &mut out);
+        let rows: Vec<&str> = out
+            .lines()
+            .filter(|line| line.matches('|').count() == 3)
+            .collect();
+        assert_eq!(rows.len(), 2, "{out}");
+        assert!(rows[0].contains("本文"), "{out}");
+        assert!(rows[1].contains("ab"), "{out}");
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
     }

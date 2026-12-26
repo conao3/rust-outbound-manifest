@@ -176,17 +176,17 @@ fn a_manifest_sealed_by_the_earlier_format_still_verifies() {
 #[test]
 fn help_is_available_at_every_level() {
     let directory = tempfile::tempdir().unwrap();
-    for args in [
-        vec!["help"],
-        vec!["manifest", "help"],
-        vec!["manifest", "seal-manifest", "help"],
+    for (args, expected) in [
+        (vec!["help"], "Usage:"),
+        (vec!["manifest", "help"], "Usage:"),
+        (vec!["manifest", "seal-manifest", "help"], "--approval-note"),
     ] {
         let output = run(directory.path(), &args);
         assert_eq!(output.status.code(), Some(0), "{args:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Usage:"), "{args:?}");
+        assert!(stdout.contains(expected), "{args:?}");
     }
-    let output = run(directory.path(), &["manifest", "seal-manifest", "help"]);
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--approval-note"));
 }
 
 fn assert_parameter_error(output: Output, expected_stderr: &str) {
@@ -1511,6 +1511,43 @@ fn a_ledger_accepts_a_recorded_approval_once() {
             .count(),
         2
     );
+}
+
+#[test]
+fn a_full_ledger_is_rejected_before_anything_is_written() {
+    let directory = fixture();
+    let dir = directory.path();
+    json(&run(dir, CREATE));
+    let manifest = dir.join("task/outbound.json");
+    let ledger = dir.join("ledger.jsonl");
+    let approval = &[
+        "--approval-note",
+        "approved",
+        "--ledger-file",
+        "ledger.jsonl",
+    ];
+    json(&seal(dir, "task/outbound.json", approval));
+    let sealed = fs::read(&manifest).unwrap();
+    let recorded = fs::read_to_string(&ledger).unwrap();
+    let padding = " ".repeat((16 << 20) - recorded.len());
+    let full = format!("{}{padding}\n", recorded.trim_end());
+    fs::write(&ledger, &full).unwrap();
+
+    let verify = [
+        &["manifest", "verify-manifest"],
+        MANIFEST,
+        &["--ledger-file", "ledger.jsonl", "--export-dir", "out"],
+    ]
+    .concat();
+    assert_target_error(run(dir, &verify), "ledger has no room");
+    assert!(!dir.join("out").exists());
+    let reseal = [&approval[..], &["--reseal"]].concat();
+    assert_target_error(
+        seal(dir, "task/outbound.json", &reseal),
+        "ledger has no room",
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), sealed);
+    assert!(fs::read_to_string(&ledger).unwrap() == full);
 }
 
 #[test]
